@@ -4,7 +4,7 @@ Reference: [ThreatDefence at 354e8a3](https://github.com/ThreatDefence/agentic-a
 
 ## Suricata differential replay
 
-The [comparison gate](tests/compare-source.rb) reads the pinned Git objects, not the checkout's working files. It runs both implementations on the same [956-packet fixture](tests/campaign.pcap), requires all 65 upstream SIDs to fire, and checks mapped SID, IPs, ports, protocol and EVE transaction ID where available. Separate [standalone checks](tests/replay-campaign.sh) reject unexpected application alerts. A successful comparison proves agreement on these transactions, not equivalence on all possible traffic.
+The [comparison gate](tests/compare-source.rb) reads pinned Git objects and requires all 65 upstream SIDs to fire on the [956-packet fixture](tests/campaign.pcap). Application findings must match the mapped SID, directed flow and transaction ID where available. Address findings must match confidence tier and unordered IP pair, not every packet or connection: repeated alerts are deliberately suppressed. [Standalone checks](tests/replay-campaign.sh) also verify exact counts, initiator direction, independent pairs and the hourly reset.
 
 | Upstream SID(s) | Local SID(s) | Evidence and control |
 |---|---|---|
@@ -16,7 +16,9 @@ The [comparison gate](tests/compare-source.rb) reads the pinned Git objects, not
 | 9726060-061 | 1004819-020 | Three exact historical BLOODALCHEMY DNS/SNI names; suffix lookalikes excluded. Not ARTEX attribution. |
 | 9726062-065 | 1004821-024 | Callback, community and toolkit DNS zones. Label boundaries and home-client direction; generic services are context only. |
 | 9726066-068 | 1004825-027 | Toolkit HTTP host, test-path filename or hostname literal on TCP 8000. No proof of file execution or C2. |
-| 9726500-537 | 1004830-033 | Default: 86 medium-confidence address/subnet entries in both directions. Historical comparison enables 16 low-confidence entries via the opt-in file (SIDs 1004832-033). All remain in Zeek intel. This [confidence policy](https://github.com/ThreatDefence/agentic-attack-detections/pull/46) affects Suricata alerting, not inventory membership. |
+| 9726500-537 | 1004830, 1004832 | One bidirectional header per tier, generated from the pinned inventory: 86 medium entries by default, 16 low entries opt-in. `flow:to_server` selects the engine's initiator direction rather than relying on the IP-only fast path; it does not prove a completed handshake. Pair limiting ignores ports and direction. All entries remain in Zeek intel. |
+
+The list includes historical cloud addresses in Alibaba, Oracle, DigitalOcean and OVH space, including `209.38.44.23`; shared infrastructure and reassignment limit attribution. Only the listed entries match, not entire cloud provider prefixes. The explicit `92.255.57.0/24` is the exception to individual-host matching. A single generated list per tier retains CIDR matching without requiring a separately configured reputation database. Review dates are fixed in the generator so regeneration alone cannot renew stale indicators.
 
 ## Zeek and hunts
 

@@ -37,6 +37,19 @@ def http(case, path='/', header='', host='example.test', response_header='', bod
     tcp(client, server, 80, request, response)
 
 
+if sys.argv[1:2] == ['--ip-policy']:
+    cloud = '144.172.64.128'
+    home = '10.22.0.1'
+    for offset, client, server in [(0, home, cloud), (20, home, cloud), (40, cloud, home),
+                                   (60, cloud, '10.22.0.2'), (80, home, '92.255.57.254'),
+                                   (100, home, '92.255.58.1'), (3610, home, cloud)]:
+        start = len(packets)
+        tcp(client, server, 4242, b'hello', b'reply')
+        for packet in packets[start:]:
+            packet.time += offset
+    wrpcap(sys.argv[2], packets)
+    sys.exit(0)
+
 if sys.argv[1:2] == ['--console']:
     description = b'LLM ' + bytes.fromhex('e9a9b1e58aa8e79a84e887aae4b8bbe6b897e9808fe6b58be8af95e7b3bbe7bb9fe68ea7e588b6e58fb0')
     asset = b'<script src="/_next/static/example.js"></script>'

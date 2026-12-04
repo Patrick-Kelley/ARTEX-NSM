@@ -27,8 +27,8 @@ baseline.lines.grep(/^alert /).each do |line|
                  when 9726040..9726041 then 1004817
                  when 9726042 then 1004818
                  when 9726060..9726068 then 1004819 + sid - 9726060
-                 when 9726514, 9726515, 9726534, 9726535 then 1004832 + sid % 2
-                 when 9726500..9726537 then 1004830 + sid % 2
+                 when 9726514, 9726515, 9726534, 9726535 then 1004832
+                 when 9726500..9726537 then 1004830
                  else abort "Unmapped baseline SID #{sid}"
                  end
 end
@@ -45,7 +45,15 @@ Dir.mktmpdir do |work|
   end
   upstream, candidate = outputs
   abort 'Fixture did not exercise every baseline SID' unless upstream.map(&:first).uniq.sort == mapping.keys.sort
-  missing = upstream.reject { |sid, *flow| candidate.include?([mapping.fetch(sid), *flow]) }
+  ip_pairs = candidate.select { |sid, *| [1004830, 1004832].include?(sid) }.map { |sid, src, _, dst, *| [sid, *[src, dst].sort] }.to_set
+  missing = upstream.reject do |sid, *flow|
+    local_sid = mapping.fetch(sid)
+    if [1004830, 1004832].include?(local_sid)
+      ip_pairs.include?([local_sid, *flow.values_at(0, 2).sort])
+    else
+      candidate.include?([local_sid, *flow])
+    end
+  end
   abort "Missing local equivalents: #{missing.inspect}" unless missing.empty?
 end
-puts "PASS: historical profile (low-confidence rules enabled): #{mapping.size} upstream SIDs mapped by transaction; exact typed intel inventory matches."
+puts "PASS: #{mapping.size} historical SIDs exercised; application transactions and rate-limited IP pairs mapped; exact typed intel inventory matches."
