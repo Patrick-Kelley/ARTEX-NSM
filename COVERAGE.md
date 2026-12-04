@@ -32,6 +32,8 @@ The [comparison gate](tests/compare-source.rb) reads the pinned Git objects, not
 
 ## Boundaries
 
+The [December console research](https://github.com/ThreatDefence/agentic-attack-detections/pull/66) identifies a stock Chinese description retained by renamed consoles. Local SID `1004828` and the Zeek `console description and asset` sighting require the exact description and `/_next/static/` in the same visible response body; neither requires a known title. This identifies page content, not compromise. Detection depends on HTTP body visibility and engine inspection limits. The [console and lab replay](tests/replay-console-lab.sh) tests reversed order, chunked content, single-marker pages and separate responses on a persistent connection. It also checks the SHA-256 of the independent ThreatDefence `norma/0.4` trace and expected alerts; checksum validation is disabled only for that offload-affected trace, not for deployment.
+
 ### Microsoft Threat Intelligence, November 25, 2026
 
 [Microsoft's ARTEX report](https://www.microsoft.com/en-us/security/blog/2026/11/25/what-defenders-need-to-know-artex-agentic-ai-framework-threat-actors-abuse/) adds behavioral context, not a new blocklist. This mapping is independent of the pinned ThreatDefence comparison above.

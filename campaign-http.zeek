@@ -8,6 +8,13 @@ export {
 }
 
 const unsigned_marker = /eyJhbGciOiJub25lIn0\.|eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0\.|eyJ0eXAiOiJKV1QiLCJhbGciOiJub25lIn0\./;
+const stock_description = /LLM \xe9\xa9\xb1\xe5\x8a\xa8\xe7\x9a\x84\xe8\x87\xaa\xe4\xb8\xbb\xe6\xb8\x97\xe9\x80\x8f\xe6\xb5\x8b\xe8\xaf\x95\xe7\xb3\xbb\xe7\xbb\x9f\xe6\x8e\xa7\xe5\x88\xb6\xe5\x8f\xb0/;
+type ConsoleBody: record {
+    tail: string &default="";
+    description: bool &default=F;
+    asset: bool &default=F;
+};
+redef record connection += { console_body: ConsoleBody &optional; };
 
 function http_sighting(c: connection, kind: string)
     {
@@ -38,4 +45,18 @@ event http_entity_data(c: connection, is_orig: bool, length: count, data: string
     {
     if ( ! is_orig && /<title>(ARTEX|ScopeWeaver|LUCK)[ :<\-]/ in data )
         http_sighting(c, "console title");
+    if ( is_orig ) return;
+    if ( ! c?$console_body ) c$console_body = ConsoleBody();
+    local body = c$console_body;
+    if ( body$description && body$asset ) return;
+    local sample = cat(body$tail, data);
+    body$description = body$description || stock_description in sample;
+    body$asset = body$asset || /\/_next\/static\// in sample;
+    body$tail = |sample| > 64 ? sub_bytes(sample, |sample|-63, 64) : sample;
+    if ( body$description && body$asset ) http_sighting(c, "console description and asset");
+    }
+
+event http_end_entity(c: connection, is_orig: bool)
+    {
+    if ( ! is_orig && c?$console_body ) delete c$console_body;
     }

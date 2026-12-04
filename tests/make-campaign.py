@@ -37,6 +37,24 @@ def http(case, path='/', header='', host='example.test', response_header='', bod
     tcp(client, server, 80, request, response)
 
 
+if sys.argv[1:2] == ['--console']:
+    description = b'LLM ' + bytes.fromhex('e9a9b1e58aa8e79a84e887aae4b8bbe6b897e9808fe6b58be8af95e7b3bbe7bb9fe68ea7e588b6e58fb0')
+    asset = b'<script src="/_next/static/example.js"></script>'
+    ordinary = bytes.fromhex('e9a696e9a1b5')
+    request = b'GET / HTTP/1.1\r\nHost: fixture.test\r\n\r\n'
+
+    def chunked(parts):
+        chunks = [b'<title>Example</title>', *parts]
+        return (b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/html\r\n\r\n'
+                + b''.join(b'%x\r\n' % len(part) + part + b'\r\n' for part in chunks) + b'0\r\n\r\n')
+
+    for case, parts in enumerate([[description[:11], description[11:], asset], [asset, description],
+                                  [ordinary, asset], [description]], 1):
+        tcp(f'192.0.2.{case}', outside, 80, request, chunked(parts))
+    tcp('192.0.2.5', outside, 80, request * 2, chunked([description]) + chunked([asset]))
+    wrpcap(sys.argv[2], packets)
+    sys.exit(0)
+
 marker = 'eyJhbGciOiJub25lIn0.'
 http(10, header='User-Agent: ARTEX-worker/1.0')
 http(11, '/zzz-nonexistent-xyz123')

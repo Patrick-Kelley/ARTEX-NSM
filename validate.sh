@@ -5,4 +5,5 @@ root=$(dirname "$0")
 bash "$root/tests/replay-local.sh"
 ruby "$root/tests/hunt-http.rb"
 ruby "$root/tests/hunt-shared.rb"
+bash "$root/tests/replay-console-lab.sh"
 exec bash "$root/tests/replay-campaign.sh"

@@ -2,6 +2,8 @@
 
 Source: [ThreatDefence agentic-attack-detections](https://github.com/ThreatDefence/agentic-attack-detections/blob/354e8a309803730b8f01fba1489aa0ea00d38ae6/LICENSE). The following notice applies to the upstream indicator data.
 
+The same MIT notice applies to the unmodified [norma lab capture](https://github.com/ThreatDefence/agentic-attack-detections/blob/3765c357192268045c05214efa7091551b352b65/frameworks/artex/tests/artex-norma-lab-sample.pcap), included for independent offline regression testing.
+
 MIT License
 
 Copyright (c) 2026 ThreatDefence Pty Ltd
