@@ -2,7 +2,7 @@
 
 ARTEX-NSM is a standalone set of network detections for Zeek and Suricata. It observes DNS lookups, subsequent TCP connections, TLS server names, and HTTP client behavior associated with reported campaigns. A match describes what the sensor saw; it does not establish which tool or operator sent the traffic.
 
-**Coverage baseline:** All 65 pinned upstream ARTEX Suricata signatures fired on the comparison capture, with a corresponding local finding on each directed flow/transaction. The standalone Zeek intel snapshot matches all 167 upstream indicator/type pairs. See the [coverage matrix](COVERAGE.md) for mapping, intentional differences, and the limits of that claim.
+**Coverage baseline:** With the optional low-confidence IP rules enabled, all 65 pinned upstream ARTEX Suricata signatures fired on the comparison capture with corresponding local findings. The default profile deliberately omits low-confidence IP alerts; Zeek retains all 167 upstream indicator/type pairs. See the [coverage matrix](COVERAGE.md) for mapping and limits.
 
 ## Deploy
 
@@ -11,6 +11,8 @@ The [November 25 Microsoft report mapping](COVERAGE.md#microsoft-threat-intellig
 Load [campaign.zeek](campaign.zeek) in Zeek. Configure `Site::local_nets` and optionally `LocalNSM::monitored_servers`. Inspect `notice.log` for behaviors and `intel.log` for sightings; use JSON logs for the offline hunts. Intel matching enables hashing of visible files, so baseline CPU cost before production rollout. State for the native behavioral correlations is per worker.
 
 Load **all five** Suricata rule files: [campaign.rules](campaign.rules), [campaign-ip.rules](campaign-ip.rules), [local-http.rules](local-http.rules), [local-sni.rules](local-sni.rules), and [local-dns.rules](local-dns.rules). Set `HOME_NET` and `EXTERNAL_NET`, enable EVE alerts and check local SID allocation. Historical/shared addresses are hunt context, not a recommended blocklist.
+
+Upgrading from v0.2.0: replace the old address rules file and reload Suricata. The 16 low-confidence addresses now remain searchable through Zeek intel without default IP alerts. To restore the historical inbound/outbound alerts (SIDs `1004832` and `1004833`), explicitly load [optional/low-confidence-ip.rules](optional/low-confidence-ip.rules) as well. Do not recursively load optional rule files for the default profile.
 
 Optional retrospective hunts consume bounded, non-duplicated Zeek JSON logs. Supply up to seven days for cadence or fourteen days for reader/toolchain hunts; memory use grows with the input window. Set site-specific CIDRs. Combine log shards of the **same type** from the same investigation window.
 

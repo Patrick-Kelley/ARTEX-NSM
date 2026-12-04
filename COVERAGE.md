@@ -16,7 +16,7 @@ The [comparison gate](tests/compare-source.rb) reads the pinned Git objects, not
 | 9726060-061 | 1004819-020 | Three exact historical BLOODALCHEMY DNS/SNI names; suffix lookalikes excluded. Not ARTEX attribution. |
 | 9726062-065 | 1004821-024 | Callback, community and toolkit DNS zones. Label boundaries and home-client direction; generic services are context only. |
 | 9726066-068 | 1004825-027 | Toolkit HTTP host, test-path filename or hostname literal on TCP 8000. No proof of file execution or C2. |
-| 9726500-537 | 1004830-033 | All 102 addresses/subnets in both directions: 86 medium, 16 low per indicator inventory. The four local IDs encode direction and confidence, not upstream actor labels. |
+| 9726500-537 | 1004830-033 | Default: 86 medium-confidence address/subnet entries in both directions. Historical comparison enables 16 low-confidence entries via the opt-in file (SIDs 1004832-033). All remain in Zeek intel. This [confidence policy](https://github.com/ThreatDefence/agentic-attack-detections/pull/46) affects Suricata alerting, not inventory membership. |
 
 ## Zeek and hunts
 

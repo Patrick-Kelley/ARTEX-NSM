@@ -16,6 +16,7 @@ end
 abort 'Intel membership mismatch' unless pairs(pinned(source, pin, 'zeek/intel/artex.intel')) == pairs(File.read(File.join(root, 'campaign.intel')))
 baseline = %w[artex.rules artex-ip.rules].map { |name| pinned(source, pin, "suricata/#{name}") }.join("\n")
 local = Dir[File.join(root, 'campaign*.rules')].sort.map { |path| File.read(path) }.join("\n")
+local += "\n" + File.read(File.join(root, 'optional/low-confidence-ip.rules'))
 mapping = {}
 baseline.lines.grep(/^alert /).each do |line|
   sid = line[/sid:(\d+)/, 1].to_i
@@ -47,4 +48,4 @@ Dir.mktmpdir do |work|
   missing = upstream.reject { |sid, *flow| candidate.include?([mapping.fetch(sid), *flow]) }
   abort "Missing local equivalents: #{missing.inspect}" unless missing.empty?
 end
-puts "PASS: #{mapping.size} upstream SIDs exercised and mapped by transaction; exact typed intel inventory matches."
+puts "PASS: historical profile (low-confidence rules enabled): #{mapping.size} upstream SIDs mapped by transaction; exact typed intel inventory matches."
