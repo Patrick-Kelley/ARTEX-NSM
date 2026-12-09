@@ -3,3 +3,4 @@
 @load ./campaign-http
 @load ./campaign-flows
 @load ./campaign-intel
+@load ./nemesiis

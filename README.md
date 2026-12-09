@@ -27,6 +27,8 @@ The shared hunt also accepts `dns`, `ssl`, or `conn` and the corresponding JSON 
 
 ## Additional Local Signals
 
+- [nemesiis.zeek](nemesiis.zeek): notices for NemesIIS/CVE-2026-142748 exploit quote prefixes, the `X-VulTriggered` and `X-Marker: hackedhacked` markers, WinSxS ASP.NET webadmin paths and bursts, temporary output-file reads, and reported VB.NET command/payload shapes. These are context-rich leads, not proof of successful exploitation or compromise.
+
 - [local-dns.zeek](local-dns.zeek) and [local-dns.rules](local-dns.rules): an exact DNS query for a listed campaign payload hostname is a sighting, even without an answer (Suricata SID `1004805`). Zeek separately reports when the same client establishes TCP on any port to an IPv4 address returned in a matching A answer, within its TTL and a five-minute state cap. This is address contact, not proof that the hostname was used or a payload was downloaded.
 
 - [local-http.zeek](local-http.zeek): three notices. Detect an ARTEX replay-nonce request header, correlate a reported CyberStrikeAI header pair within one request without logging token values, and flag an external client using three or more recognized client families across at least 20 requests to one local server in one minute.
