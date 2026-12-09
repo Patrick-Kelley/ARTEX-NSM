@@ -27,7 +27,7 @@ The shared hunt also accepts `dns`, `ssl`, or `conn` and the corresponding JSON 
 
 ## Additional Local Signals
 
-- [nemesiis.zeek](nemesiis.zeek): notices for NemesIIS/CVE-2026-142748 exploit quote prefixes, the `X-VulTriggered` and `X-Marker: hackedhacked` markers, WinSxS ASP.NET webadmin paths and bursts, temporary output-file reads, and reported VB.NET command/payload shapes. These are context-rich leads, not proof of successful exploitation or compromise.
+- [nemesiis.zeek](nemesiis.zeek): detects decoded traversal-plus-Unicode-quote paths, stronger VB.NET code-injection combinations, cookieless-token traversal, and inspection limits, alongside the `X-VulTriggered` and `X-Marker: hackedhacked` markers, WinSxS paths and bursts, temporary output-file reads, padding-only URIs, and reported payload shapes. By default it inspects the first three requests per connection, with four decoding passes and a 32 KiB path limit; each limit is configurable and path/decode truncation generates an inspection notice. These are context-rich leads, not proof of successful exploitation or compromise.
 
 - [local-dns.zeek](local-dns.zeek) and [local-dns.rules](local-dns.rules): an exact DNS query for a listed campaign payload hostname is a sighting, even without an answer (Suricata SID `1004805`). Zeek separately reports when the same client establishes TCP on any port to an IPv4 address returned in a matching A answer, within its TTL and a five-minute state cap. This is address contact, not proof that the hostname was used or a payload was downloaded.
 
