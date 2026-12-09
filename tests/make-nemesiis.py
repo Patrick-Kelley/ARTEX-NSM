@@ -120,4 +120,8 @@ requests = b''.join(
 responses = b'HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n' * 4
 packet_stream('192.0.2.54', server, 40054, requests, responses)
 
+packet_stream('192.0.2.55', server, 40055,
+              b'POST /check HTTP/1.1\r\nHost: example.test\r\nContent-Length: 21\r\n\r\nNEMESIIS-RCE:deadbeef',
+              b'HTTP/1.1 404 Not Found\r\n\r\n')
+
 wrpcap(sys.argv[1], all_packets)

@@ -34,10 +34,29 @@ jq -es 'all(.[]; .["id.orig_h"] != "192.0.2.54" or
   .note != "LocalNSM::NemesIIS_Marker_Header")' notice.log
 jq -es '[.[] | select(.note == "LocalNSM::NemesIIS_WinSxS_Burst" and
   .["id.orig_h"] == "192.0.2.42")] | length == 1' notice.log
+suricata -V
+mkdir suricata
+suricata -T -S "$root/local-nemesiis.rules" -l "$work/suricata"
+suricata -r "$pcap" -S "$root/local-nemesiis.rules" -l "$work/suricata"
+jq -es '
+  map(select(.event_type == "alert") |
+      [.alert.signature_id, .src_ip]) |
+  unique | sort ==
+  [[1004840,"192.0.2.46"],[1004840,"192.0.2.47"],
+   [1004840,"192.0.2.51"],[1004840,"192.0.2.52"],
+   [1004841,"192.0.2.46"],[1004841,"192.0.2.47"],
+   [1004841,"192.0.2.52"],
+   [1004842,"192.0.2.48"],[1004842,"192.0.2.53"],
+   [1004843,"192.0.2.42"],
+   [1004844,"192.0.2.41"],[1004844,"192.0.2.54"],
+   [1004845,"192.0.2.41"],[1004846,"192.0.2.44"],
+   [1004847,"192.0.2.43"],[1004848,"192.0.2.55"],
+   [1004849,"192.0.2.40"]]
+' "$work/suricata/eve.json"
 mkdir path-limit
 cd path-limit
 zeek -r "$pcap" "$root/nemesiis.zeek" LogAscii::use_json=T \
   -e 'redef LocalNSM::max_path_bytes = 250;'
 jq -es 'any(.[]; .note == "LocalNSM::NemesIIS_Inspection_Limit" and
   .["id.orig_h"] == "192.0.2.45")' notice.log
-echo 'PASS: NemesIIS Zeek replay'
+echo 'PASS: NemesIIS Zeek and Suricata replay'
