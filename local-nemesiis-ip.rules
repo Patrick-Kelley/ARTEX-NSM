@@ -1,0 +1,2 @@
+alert ip $HOME_NET any <> [134.209.214.41,137.184.195.44,79.133.42.141,91.224.92.155] any (msg:"LOCAL NemesIIS incident source IP sighting 2026-12-09 - confirmed"; flow:to_server; threshold:type limit, track by_both, count 1, seconds 3600; metadata:review_by 2027_01_03; sid:1004857; rev:1;)
+alert ip $HOME_NET any <> [75.127.14.90] any (msg:"LOCAL NemesIIS incident source IP sighting 2026-12-09 - probable"; flow:to_server; threshold:type limit, track by_both, count 1, seconds 3600; metadata:review_by 2027_01_03; sid:1004858; rev:1;)

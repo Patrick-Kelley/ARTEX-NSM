@@ -4,3 +4,4 @@
 @load ./campaign-flows
 @load ./campaign-intel
 @load ./nemesiis
+@load ./nemesiis-intel

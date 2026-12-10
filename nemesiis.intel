@@ -1,0 +1,6 @@
+#fields	indicator	indicator_type	meta.source	meta.desc
+134.209.214.41	Intel::ADDR	Incident-NemesIIS-confirmed	Source of cleartext exploit requests on 2026-12-09
+137.184.195.44	Intel::ADDR	Incident-NemesIIS-confirmed	Source of cleartext exploit requests on 2026-12-09
+75.127.14.90	Intel::ADDR	Incident-NemesIIS-probable	Connection timing matched key-test payloads on 2026-12-09; no log names it
+79.133.42.141	Intel::ADDR	Incident-NemesIIS-confirmed	Forwarded client on exploit requests on 2026-12-09; scanner-check payloads
+91.224.92.155	Intel::ADDR	Incident-NemesIIS-confirmed	Forwarded client on exploit requests on 2026-12-09; command execution

@@ -56,3 +56,37 @@ For triage, verify authorized scanners, approved webhook integrations and proxy/
 - Cross-worker native correlations, unseen/cached DNS, encrypted app data, unobserved handshakes and incomplete file reassembly can cause misses. HTTP response title matching in Zeek is chunk-local. Site and allowlist settings, proxy/NAT identity, historical IP reuse and legitimate tools affect specificity. Test traffic does not estimate production precision or recall.
 
 To refresh **only** the pinned factual snapshot, run `ruby tools/refresh-indicators.rb /path/to/agentic-attack-detections`; neither refresh nor upstream access is needed to deploy or replay the standalone pack.
+
+### NemesIIS incident, December 2026
+
+Exploitation of CVE-2026-142748 was worked first-hand on 9-10 December 2026. One attack arrived over cleartext HTTP and was captured; the others arrived over HTTPS and were reconstructed from the servers afterwards. The earlier detections were written from public reporting, and the real requests differed: the quote prefix came before the traversal, a cookieless token preceded it, U+2028 separated the statements, and every marker was set on the response. Replayed against the previous version, the captured request shape fired one Suricata signature of ten and nothing reported the outcome. The [fixture generator](tests/make-nemesiis.py) rebuilds the observed shapes with documentation addresses and invented WinSxS build identifiers, so no fixture names a folder that exists.
+
+| Observed | Zeek | Suricata |
+|---|---|---|
+| Quote prefix `/:<quote>,1)`, alone or after a cookieless token such as `/(X(A))/` | `NemesIIS_Exploit_URI` | `1004849` |
+| VB.NET in the path, with raw or encoded U+2028 between statements and spaces, `+` or `%20` inside them | `NemesIIS_Code_Injection_Path`, in any order | `1004840`, `1004841`, in any order |
+| Cookieless token with a trailing `/..` | `NemesIIS_Cookieless_Traversal` | `1004842` |
+| WinSxS webadmin target | `NemesIIS_WinSxS_Path`; `NemesIIS_WinSxS_Burst` for three paths from one client, or paths from more than one client to one server | `1004843` |
+| `200` (executed), `404` (wrong build), `500` (failed) | Status, body length and delay on every request notice; `NemesIIS_Likely_Execution` on `200` | `1004850` on `200` |
+| Response header `X-Marker: hackedhacked` or `pwned`, `X-VulTriggered`; body beginning `NEMESIIS-RCE:`; `RCE:` in the response to an exploit path | `NemesIIS_Response_Marker` | `1004851`-`1004854` |
+| Command or file path supplied in request header `X-Cmd` or `X-Path` | `NemesIIS_Input_Header`, value not logged | `1004855`, `1004856` |
+| Payload purpose: marker, command execution, file read, key use, out-of-band input, separator evasion | Capability in `sub` | Not classified |
+| `POST` with a small `text/plain` body, no `User-Agent`, IP-literal `Host` | Request shape in `sub`; not an alert | Not covered |
+| The same request on the inner leg of a reverse proxy | Forwarded client in `src` and `sub`; burst keyed on it | Alerts on both legs; client not extracted |
+| Five source addresses | [nemesiis.intel](nemesiis.intel): four confirmed, one probable | `1004857`, `1004858`, once per pair per hour |
+| Three client JA3 values, uniqueness not assessed | Annotated by the hunt when `ssl.log` carries JA3 | Optional `1004859`-`1004861` |
+| A new source opening many one-request TLS connections, first across several servers and then to a few | [hunt-fanout.rb](hunt-fanout.rb) over `conn` and `ssl` logs | Not covered |
+
+An exploit path, for the outcome findings, is the quote prefix or the WinSxS webadmin path; Zeek also accepts a code-injection path. A `302` to a cookieless request is ASP.NET's ordinary redirect and is not an outcome finding. On a persistent connection the status is tied to its own request: Zeek pairs transactions in order, and Suricata uses transactional rules because a flowbit would credit a later `200` to an earlier exploit request.
+
+Limits:
+
+- **Everything except the hunt and the indicators requires visible HTTP.** Only one of the incident's attacks was visible to a sensor. For the others, the evidence was on the servers: IIS logs, newly compiled `App_Web_default.aspx.*.dll` files under Temporary ASP.NET Files, and ASP.NET's per-page compilation records, which store the request path.
+- The command is not recoverable when it travels in the request body or a header. The captured requests carried a small body whose content was not seen; no signature depends on it. A `200` on a command-execution payload warrants treating server credentials as exposed until the host shows otherwise.
+- A `200` is not proof. An intermediary can answer `200` for a request the application never ran, and the injected command can fail after the page has run.
+- The hunt is behavioural and not specific to this vulnerability. Its limits are learned per destination from the input, so a server whose established clients already burst hides a similar burst, a single day of input makes every source new, and a burst split across two five-minute windows is counted in halves. It has been tested on synthetic records shaped on the incident, not on production traffic.
+- Suricata's default PCRE match limit made backtracking expressions fail silently on long paths, so the URI signatures match the path alone. In replay they matched a 4.4 KB request line and not an 8.4 KB one, which the engine truncated; Zeek inspects up to its 32 KiB path limit and reports when that is exceeded. SIDs `1004850` and `1004854` need Suricata 8.0 or later.
+- Zeek reads `X-Forwarded-For` only when the connection comes from a local address, and takes the right-most address that is not local. Earlier entries are client-supplied. Configure `Site::local_nets`; RFC 5737 documentation ranges are local by default in Zeek, which matters only in replay.
+- `X-Cmd` or `X-Path` on an ordinary path is silent by design: the names are generic and the finding depends on the exploit path.
+- The JA3 signatures load but have no positive fixture, and Zeek's intel framework has no JA3 type without an additional package, so the values are not in the Zeek feed.
+- Cloud-metadata probing from a compromised server was evaluated as a network detection and rejected. Link-local metadata requests did not reach the sensor, and metadata hostnames were resolved routinely by legitimate software. It would need a per-host baseline.

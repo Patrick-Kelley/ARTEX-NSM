@@ -36,11 +36,16 @@ jq -es '[.[] | select(.note == "LocalNSM::NemesIIS_WinSxS_Burst" and
   .["id.orig_h"] == "192.0.2.42")] | length == 1' notice.log
 suricata -V
 mkdir suricata
-suricata -T -S "$root/local-nemesiis.rules" -l "$work/suricata"
-suricata -r "$pcap" -S "$root/local-nemesiis.rules" -l "$work/suricata"
-jq -es '
-  map(select(.event_type == "alert") |
-      [.alert.signature_id, .src_ip]) |
+home='vars.address-groups.HOME_NET=[198.51.100.0/24]'
+cat "$root/local-nemesiis.rules" "$root/local-nemesiis-ip.rules" > "$work/nemesiis.rules"
+suricata -T -S "$work/nemesiis.rules" -l "$work/suricata" --set "$home"
+suricata -T -S "$root/optional/nemesiis-ja3.rules" -l "$work/suricata" --set "$home"
+suricata -r "$pcap" -S "$work/nemesiis.rules" -l "$work/suricata" --set "$home"
+jq -s 'map(select(.event_type == "alert") |
+  [.alert.signature_id, (if .src_port == 80 then .dest_ip else .src_ip end)])' \
+  "$work/suricata/eve.json" > "$work/alerts.json"
+jq -e '
+  map(select(.[1] | test("^192\\.0\\.2\\.(4[0-9]|5[0-5])$"))) |
   unique | sort ==
   [[1004840,"192.0.2.46"],[1004840,"192.0.2.47"],
    [1004840,"192.0.2.51"],[1004840,"192.0.2.52"],
@@ -52,11 +57,110 @@ jq -es '
    [1004845,"192.0.2.41"],[1004846,"192.0.2.44"],
    [1004847,"192.0.2.43"],[1004848,"192.0.2.55"],
    [1004849,"192.0.2.40"]]
-' "$work/suricata/eve.json"
+' "$work/alerts.json"
+jq -e '
+  (["192.0.2.60","192.0.2.61","192.0.2.77","192.0.2.78","192.0.2.79",
+    "192.0.2.80","192.0.2.81","198.51.100.20"] as $clients |
+   [$clients[] as $client | (1004840,1004841,1004842,1004843,1004849) | [., $client]]) - . == []
+' "$work/alerts.json"
+jq -e '
+  map(select(.[0] >= 1004850)) | sort ==
+  ([[1004850,"192.0.2.60"],[1004850,"192.0.2.61"],[1004850,"192.0.2.96"],
+    [1004850,"198.51.100.20"],[1004850,"198.51.100.20"],
+    [1004851,"192.0.2.70"],[1004851,"192.0.2.71"],[1004852,"192.0.2.72"],
+    [1004853,"192.0.2.73"],[1004854,"192.0.2.74"],
+    [1004855,"192.0.2.75"],[1004856,"192.0.2.76"],
+    [1004857,"134.209.214.41"],[1004857,"137.184.195.44"],
+    [1004857,"79.133.42.141"],[1004857,"91.224.92.155"],
+    [1004858,"75.127.14.90"]] +
+   [range(70;77) | [1004850,"192.0.2.\(.)"]] | sort)
+' "$work/alerts.json"
+jq -e 'all(.[]; .[1] | test("^192\\.0\\.2\\.9[0-4]$") | not)' "$work/alerts.json"
 mkdir path-limit
 cd path-limit
 zeek -r "$pcap" "$root/nemesiis.zeek" LogAscii::use_json=T \
   -e 'redef LocalNSM::max_path_bytes = 250;'
 jq -es 'any(.[]; .note == "LocalNSM::NemesIIS_Inspection_Limit" and
   .["id.orig_h"] == "192.0.2.45")' notice.log
+zeek -a "$root/campaign.zeek"
+mkdir "$work/incident"
+cd "$work/incident"
+zeek -r "$pcap" "$root/nemesiis.zeek" "$root/nemesiis-intel.zeek" LogAscii::use_json=T \
+  -e 'redef Site::private_address_space_is_local=F; redef Site::local_nets += {198.51.100.0/24};'
+jq -s 'map(select(.note | startswith("LocalNSM::NemesIIS_")) |
+  {note: (.note | sub("LocalNSM::NemesIIS_"; "")), client: .["id.orig_h"], src, msg, sub: (.sub // ""),
+   kind: ((.msg | capture("marker: (?<kind>[^;.]*)").kind) // ""),
+   status: ((.msg | capture("response (?<status>[0-9]+)").status | tonumber) // null),
+   bytes: ((.msg | capture(", (?<bytes>[0-9]+) body bytes").bytes | tonumber) // null)})' \
+  notice.log > findings.json
+jq -e '
+  map(select(.note == "Likely_Execution") | [.client, .src]) | sort ==
+  ([["192.0.2.60","192.0.2.60"],["192.0.2.61","192.0.2.61"],["192.0.2.96","192.0.2.96"],
+    ["198.51.100.20","192.0.2.60"],["198.51.100.20","192.0.2.61"]] +
+   [range(70;77) | "192.0.2.\(.)" | [., .]] | sort)
+' findings.json
+jq -e 'all(.[] | select(.note == "Likely_Execution"); .status == 200 and (.msg | contains("likely executed")))' findings.json
+jq -e '
+  map(select(.note == "Code_Injection_Path" and (.client | test("^192\\.0\\.2\\.6[01]$"))) |
+      [.client, .status, .bytes]) | sort ==
+  [["192.0.2.60",200,0],["192.0.2.60",404,1885],["192.0.2.60",500,3420],
+   ["192.0.2.61",200,0],["192.0.2.61",500,3420]]
+' findings.json
+jq -e '
+  any(.[]; .client == "192.0.2.60" and .note == "Exploit_URI" and
+    .kind == "exploit quote prefix after cookieless token" and
+    .sub == "payload capability: command execution, out-of-band input; request shape: POST with 70-byte text/plain body, no User-Agent, IP-literal Host") and
+  ([.[] | select(.client == "192.0.2.61" and .note == "WinSxS_Burst") | .kind] ==
+    ["WinSxS exploit paths from more than one client to one server in ten minutes"])
+' findings.json
+jq -e '
+  map(select(.client == "198.51.100.20")) |
+  all(.[]; . as $finding | (.src | test("^192\\.0\\.2\\.6[01]$")) and
+    (.sub | contains("forwarded client \($finding.src) named by X-Forwarded-For"))) and
+  (map(select(.note == "WinSxS_Burst") | [.src, .kind]) | sort ==
+    [["192.0.2.60","three distinct WinSxS exploit paths in ten minutes"],
+     ["192.0.2.61","WinSxS exploit paths from more than one client to one server in ten minutes"]])
+' findings.json
+jq -e '
+  map(select(.note == "Response_Marker") | [.client, .kind]) | sort ==
+  [["192.0.2.70","response header X-Marker: hackedhacked"],
+   ["192.0.2.71","response header X-Marker: pwned"],
+   ["192.0.2.72","response header X-VulTriggered"],
+   ["192.0.2.73","response body begins NEMESIIS-RCE:"],
+   ["192.0.2.74","response body contains RCE: after an exploit path"]]
+' findings.json
+jq -e '
+  map(select(.note == "Input_Header") | [.client, .kind]) | sort ==
+  [["192.0.2.75","command carried in request header X-Cmd (value not logged)"],
+   ["192.0.2.76","file path carried in request header X-Path (value not logged)"]]
+' findings.json
+if grep -q 'fixture-value' notice.log; then
+  echo 'FAIL: request header value logged' >&2
+  exit 1
+fi
+jq -e '
+  map(select(.note == "Code_Injection_Path" and (.client | test("^192\\.0\\.2\\.7[0-6]$"))) |
+      [.client, (.sub | split("; ")[0])]) | sort ==
+  [["192.0.2.70","payload capability: marker only"],
+   ["192.0.2.71","payload capability: command execution, separator evasion"],
+   ["192.0.2.72","payload capability: key use"],
+   ["192.0.2.73","request shape: no User-Agent"],
+   ["192.0.2.74","payload capability: command execution, separator evasion"],
+   ["192.0.2.75","payload capability: command execution, out-of-band input"],
+   ["192.0.2.76","payload capability: file read, out-of-band input"]]
+' findings.json
+jq -e '
+  map(select(.note == "Code_Injection_Path" and (.client | test("^192\\.0\\.2\\.(7[7-9]|8[01]|95)$"))) |
+      [.client, (.status // "no response seen")]) | sort ==
+  [["192.0.2.77",500],["192.0.2.78",500],["192.0.2.79",500],
+   ["192.0.2.80","no response seen"],["192.0.2.81",500],["192.0.2.95",500]]
+' findings.json
+jq -e 'any(.[]; .client == "192.0.2.80" and (.msg | endswith("no response seen")))' findings.json
+jq -e 'all(.[]; .client | test("^192\\.0\\.2\\.9[0-4]$") | not)' findings.json
+jq -es '
+  map([.["seen.indicator"], (.sources | join(","))]) | unique ==
+  [["134.209.214.41","Incident-NemesIIS-confirmed"],["137.184.195.44","Incident-NemesIIS-confirmed"],
+   ["75.127.14.90","Incident-NemesIIS-probable"],["79.133.42.141","Incident-NemesIIS-confirmed"],
+   ["91.224.92.155","Incident-NemesIIS-confirmed"]]
+' intel.log
 echo 'PASS: NemesIIS Zeek and Suricata replay'
