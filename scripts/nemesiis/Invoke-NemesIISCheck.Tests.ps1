@@ -78,6 +78,46 @@ BeforeAll {
         Set-Content -LiteralPath (Join-Path $Root 'applicationHost.config') -Value $config
     }
 
+    function New-HostState {
+        # The patch state of a Windows Server 2022 host on .NET Framework 4.8, as the live reader reports it.
+        param([string]$Build, [bool]$Pending)
+        return [pscustomobject]@{
+            ProductName = 'Windows Server 2022 Datacenter'; InstallationType = 'Server'; Build = 20348; DisplayVersion = '21H2'
+            Platform = 'Windows Server 2022'; FrameworkFamily = '4.8'; FrameworkRelease = 528449; Framework35 = $false
+            InstalledV4 = $Build; InstalledV2 = ''; PendingReboot = $Pending; IisInstalled = $true; WebAdminFolders = 1
+            Patch = (Get-NemesIISPatchState -Platform 'Windows Server 2022' -Family '4.8' -HasFramework35 $false -InstalledV4 $Build -InstalledV2 '')
+        }
+    }
+
+    function Get-ReportText {
+        # The console report for collected evidence, with the patch state a live run would have read.
+        param([string]$Root, $HostState)
+        $report = Invoke-NemesIISAssessment -SinceUtc ([datetime]'2026-12-01') -Live $false -Elevated $false -AspNetTempPath @((Join-Path $Root 'Temporary ASP.NET Files')) `
+            -WindowsTempPath (Join-Path $Root 'Temp') -AppHostConfigPath (Join-Path $Root 'applicationHost.config')
+        $report.HostState = $HostState
+        return (Write-NemesIISReport -Report $report 6>&1 | Out-String)
+    }
+
+    function Add-HeavyEvidence {
+        # Far more findings than a remote-management tool keeps: long paths, many pages, files, accounts and secrets.
+        param([string]$Root)
+        $log = Get-ChildItem -LiteralPath (Join-Path $Root 'LogFiles/W3SVC1') -Filter '*.log' | Select-Object -First 1
+        $lines = foreach ($index in 1..300) { New-LogLine -Time ('10:{0:D2}:{1:D2}' -f ($index % 60), ($index % 60)) -Method 'POST' -Stem ($script:BlindStem + ('a' * 300) + $index) -Client ('192.0.2.{0}' -f (100 + $index % 100)) -Status 200 -Taken 2000 }
+        [System.IO.File]::AppendAllLines($log.FullName, [string[]]$lines)
+        $pages = Get-ChildItem -LiteralPath (Join-Path $Root 'Temporary ASP.NET Files') -Recurse -Filter 'App_Web_default.aspx.bbbb2222.*.dll' | Select-Object -First 1
+        foreach ($index in 1..60) { Copy-Item -LiteralPath $pages.FullName -Destination (Join-Path $pages.DirectoryName ('App_Web_default.aspx.d{0:D7}.x.dll' -f $index)) }
+        foreach ($index in 1..40) { Set-Content -LiteralPath (Join-Path $Root ('Temp/o_{0:D6}.txt' -f $index)) -Value 'done!' }
+        $pools = ''
+        $sites = ''
+        foreach ($index in 1..30) {
+            $folder = New-Item -ItemType Directory -Force -Path (Join-Path $Root ('sites/application-with-a-long-name-{0:D2}/wwwroot' -f $index))
+            Set-Content -LiteralPath (Join-Path $folder 'web.config') -Value '<configuration><connectionStrings><add name="db" connectionString="Password=fixture-heavy-secret" /></connectionStrings></configuration>'
+            $pools += '<add name="Pool{0}"><processModel identityType="SpecificUser" userName="EXAMPLE\svc-application-{0}" password="fixture-heavy-secret" /></add>' -f $index
+            $sites += '<site name="Site{0}" id="{0}"><application path="/"><virtualDirectory path="/" physicalPath="{1}" userName="EXAMPLE\content-{0}" password="fixture-heavy-secret" /></application></site>' -f $index, $folder.FullName
+        }
+        Set-Content -LiteralPath (Join-Path $Root 'applicationHost.config') -Value ('<configuration><system.applicationHost><applicationPools>{0}</applicationPools><sites>{1}<siteDefaults><logFile directory="{2}" /></siteDefaults></sites></system.applicationHost></configuration>' -f $pools, $sites, (Join-Path $Root 'LogFiles'))
+    }
+
     function Invoke-Check {
         # Runs the script as a user would and returns its exit code, console text and report.
         param([string]$Root, [string[]]$Extra = @())
@@ -204,7 +244,7 @@ Describe 'Patch refusal' {
 
     It 'does not call an exploit request a failure when the log carries no status' {
         $log = Join-Path $TestDrive 'headerless.log'
-        [System.IO.File]::WriteAllLines($log, @("192.0.2.71, -, 12/9/2026, 9:01:00, W3SVC1, WEB, 198.51.100.30, 1900, 512, 0, GET, $($script:StoredStem), -,"))
+        [System.IO.File]::WriteAllLines($log, @("request=$($script:StoredStem) client=192.0.2.71"))
         $found = Find-NemesIISLogEvidence -File @($log) -SinceUtc ([datetime]'2026-12-01')
         $found.Total | Should -Be 1
         $found.ByStatus['unknown'] | Should -Be 1
@@ -218,6 +258,219 @@ Describe 'Patch refusal' {
         $read.LogDirectories | Should -Contain '/var/log/site-a'
         $read.LogDirectories | Should -Contain '/var/log/central'
         ($read | ConvertTo-Json -Depth 6) | Should -Not -Match 'fixture-default-secret'
+    }
+}
+
+Describe 'Patch advice' {
+    It 'advises <Expected> when the host is <Name>' -ForEach @(
+        @{ Name = 'below the fixed build'; Build = '4.8.4700.0'; Pending = $false; Expected = 'install' }
+        @{ Name = 'at the fixed build'; Build = '4.8.4813.0'; Pending = $false; Expected = 'patched' }
+        @{ Name = 'at the fixed build with a restart pending'; Build = '4.8.4813.0'; Pending = $true; Expected = 'restart' }
+        @{ Name = 'below the fixed build with a restart pending'; Build = '4.8.4700.0'; Pending = $true; Expected = 'restart-check' }
+    ) {
+        Get-NemesIISPatchAdvice -HostState (New-HostState -Build $Build -Pending $Pending) | Should -Be $Expected
+    }
+
+    It 'advises confirming the fix when the patch state was not read' {
+        Get-NemesIISPatchAdvice -HostState $null | Should -Be 'unknown'
+    }
+
+    Context 'for a host that was only attempted' {
+        BeforeAll {
+            $script:Attempted = Join-Path $TestDrive 'advice'
+            New-Evidence -Root $script:Attempted -Outcome 'attempted'
+        }
+
+        It 'does not tell a patched host to patch' {
+            $text = Get-ReportText -Root $script:Attempted -HostState (New-HostState -Build '4.8.4813.0' -Pending $false)
+            $text | Should -Match 'VERDICT: TARGETED'
+            $text | Should -Match 'these requests would now fail'
+            $text | Should -Match 'Nothing to install'
+            $text | Should -Not -Match 'Patch now'
+            $text | Should -Not -Match 'Install the update'
+        }
+
+        It 'tells a host whose fix waits for a restart to restart' {
+            $text = Get-ReportText -Root $script:Attempted -HostState (New-HostState -Build '4.8.4813.0' -Pending $true)
+            $text | Should -Match 'waits for a restart'
+            $text | Should -Match 'Restart this host to finish installing the fix'
+            $text | Should -Not -Match 'Patch now'
+        }
+
+        It 'tells a host whose update waits for a restart to restart and check again, not to patch' {
+            $text = Get-ReportText -Root $script:Attempted -HostState (New-HostState -Build '4.8.4700.0' -Pending $true)
+            $text | Should -Match 'A restart is pending\. Restart, then check again'
+            $text | Should -Match 'Run this script again after the restart'
+            $text | Should -Match 'below fixed build, restart pending'
+            $text | Should -Not -Match 'Patch now'
+            $text | Should -Not -Match 'Install the update and restart'
+        }
+
+        It 'tells an unpatched host to patch' {
+            $text = Get-ReportText -Root $script:Attempted -HostState (New-HostState -Build '4.8.4700.0' -Pending $false)
+            $text | Should -Match 'Patch now'
+            $text | Should -Match 'Install the update and restart'
+        }
+
+        It 'asks for confirmation when the patch state is unknown' {
+            $text = Get-ReportText -Root $script:Attempted -HostState $null
+            $text | Should -Match 'Confirm the fix is installed'
+            $text | Should -Not -Match 'Patch now'
+            $text | Should -Not -Match 'Nothing to install'
+        }
+    }
+}
+
+Describe 'Held output' {
+    AfterEach {
+        $script:NemesIISOutput = $null
+        $script:NemesIISLineLimit = 0
+    }
+
+    It 'shortens each line to the limit' {
+        $script:NemesIISOutput = New-Object System.Collections.Generic.List[object]
+        $script:NemesIISLineLimit = 50
+        Write-NemesIISLine -Text ('x' * 400)
+        $script:NemesIISOutput[0][0].Length | Should -Be 50
+        $script:NemesIISOutput[0][0] | Should -Match '\.\.\.$'
+    }
+
+    It 'keeps the start and the end within the budget and says what it dropped' {
+        $script:NemesIISOutput = New-Object System.Collections.Generic.List[object]
+        Write-NemesIISLine -Text 'RESULT: first'
+        foreach ($index in 1..400) { Write-NemesIISLine -Text ('middle line {0} {1}' -f $index, ('y' * 60)) }
+        Write-NemesIISLine -Text 'RESULT: last'
+        $text = (Write-NemesIISHeld -Budget 4000 6>&1 | Out-String)
+        [System.Text.Encoding]::UTF8.GetByteCount($text) | Should -BeLessOrEqual 4000
+        $lines = @($text -split '\r?\n' | Where-Object { $_ })
+        $lines[0] | Should -Be 'RESULT: first'
+        $lines[-1] | Should -Be 'RESULT: last'
+        @($lines | Where-Object { $_ -match '^\[\.\.\. \d+ lines omitted' }).Count | Should -Be 1
+        $script:NemesIISOutput | Should -BeNullOrEmpty
+    }
+
+    It 'writes everything when it fits' {
+        $script:NemesIISOutput = New-Object System.Collections.Generic.List[object]
+        foreach ($index in 1..5) { Write-NemesIISLine -Text ('line {0}' -f $index) }
+        @((Write-NemesIISHeld -Budget 4000 6>&1 | Out-String) -split '\r?\n' | Where-Object { $_ }) | Should -Be @('line 1', 'line 2', 'line 3', 'line 4', 'line 5')
+    }
+}
+
+Describe 'Exit codes' {
+    It 'returns <Expected> for <Verdict> with patch state <State> in <Mode> mode' -ForEach @(
+        @{ Verdict = 'NO_EVIDENCE'; State = 'Vulnerable'; Mode = 'Verdict'; Expected = 0 }
+        @{ Verdict = 'TARGETED'; State = 'Patched'; Mode = 'Verdict'; Expected = 1 }
+        @{ Verdict = 'SUSPECTED'; State = 'Patched'; Mode = 'Verdict'; Expected = 2 }
+        @{ Verdict = 'LIKELY_COMPROMISED'; State = 'Patched'; Mode = 'Verdict'; Expected = 3 }
+        @{ Verdict = 'COMPROMISED'; State = 'Patched'; Mode = 'Verdict'; Expected = 4 }
+        @{ Verdict = 'NO_EVIDENCE'; State = 'Patched'; Mode = 'Attention'; Expected = 0 }
+        @{ Verdict = 'NO_EVIDENCE'; State = 'Vulnerable'; Mode = 'Attention'; Expected = 5 }
+        @{ Verdict = 'NO_EVIDENCE'; State = 'NotListed'; Mode = 'Attention'; Expected = 6 }
+        @{ Verdict = 'NO_EVIDENCE'; State = 'Unknown'; Mode = 'Attention'; Expected = 6 }
+        @{ Verdict = 'NO_EVIDENCE'; State = ''; Mode = 'Attention'; Expected = 6 }
+        @{ Verdict = 'TARGETED'; State = 'Patched'; Mode = 'Attention'; Expected = 1 }
+        @{ Verdict = 'TARGETED'; State = 'Vulnerable'; Mode = 'Attention'; Expected = 1 }
+        @{ Verdict = 'SUSPECTED'; State = 'Vulnerable'; Mode = 'Attention'; Expected = 2 }
+        @{ Verdict = 'LIKELY_COMPROMISED'; State = ''; Mode = 'Attention'; Expected = 3 }
+        @{ Verdict = 'COMPROMISED'; State = 'Vulnerable'; Mode = 'Attention'; Expected = 4 }
+    ) {
+        Get-NemesIISExitCode -Verdict $Verdict -Mode $Mode -PatchState $State | Should -Be $Expected
+    }
+}
+
+Describe 'Log formats' {
+    It 'reads the IIS log format, including a target that contains a comma and a space' {
+        $line = "91.224.92.155, -, 12/9/2026, 9:01:00, W3SVC1, WEB, 198.51.100.30, 1900, 512, 300, 500, 0, GET, /:%E2%80%9D,1)%E2%80%A8System.Diagnostics.Process.Start(cmd.exe, x)/.../.../...$($script:WebAdmin), -,"
+        $read = ConvertFrom-NemesIISLegacyLogLine -Line $line
+        $read.Format | Should -Be 'IIS'
+        $read.Field['sc-status'] | Should -Be '500'
+        $read.Field['c-ip'] | Should -Be '91.224.92.155'
+        $read.Field['time-taken'] | Should -Be '1900'
+        $read.Field['cs-uri-stem'] | Should -Match '^/:%E2%80%9D,1\).*Start\(cmd\.exe, x\)/.*default\.aspx$'
+        $read.Stamp | Should -Be ([datetime]::ParseExact('12/9/2026 9:01:00', 'M/d/yyyy H:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss'))
+    }
+
+    It 'reads the NCSA log format and converts its time to UTC' {
+        $line = '79.133.42.141 - - [09/Dec/2026:04:01:00 -0500] "GET /:%22,1)/.../.../...' + $script:WebAdmin + '?x=1 HTTP/1.1" 200 12'
+        $read = ConvertFrom-NemesIISLegacyLogLine -Line $line
+        $read.Format | Should -Be 'NCSA'
+        $read.Stamp | Should -Be '2026-12-09 09:01:00'
+        $read.Field['sc-status'] | Should -Be '200'
+        $read.Field['cs-method'] | Should -Be 'GET'
+        $read.Field['cs-uri-stem'] | Should -Be ('/:%22,1)/.../.../...' + $script:WebAdmin)
+    }
+
+    It 'returns nothing for a line in neither format' {
+        ConvertFrom-NemesIISLegacyLogLine -Line 'request=/ client=192.0.2.1' | Should -BeNullOrEmpty
+    }
+
+    It 'finds exploit requests, their outcome and known sources in IIS and NCSA logs, inside the period only' {
+        $iis = Join-Path $TestDrive 'u_in261209.log'
+        [System.IO.File]::WriteAllLines($iis, @(
+                "192.0.2.10, -, 11/1/2026, 9:00:00, W3SVC1, WEB, 198.51.100.30, 1900, 512, 300, 200, 0, GET, /:%22,1)/x, -,",
+                "192.0.2.10, -, 12/9/2026, 9:00:00, W3SVC1, WEB, 198.51.100.30, 15, 512, 300, 200, 0, GET, /default.aspx, -,",
+                "91.224.92.155, -, 12/9/2026, 9:01:00, W3SVC1, WEB, 198.51.100.30, 1900, 512, 300, 500, 0, GET, /:%E2%80%9D,1)/.../.../...$($script:WebAdmin), -,"))
+        $ncsa = Join-Path $TestDrive 'nc261209.log'
+        [System.IO.File]::WriteAllLines($ncsa, @(
+                '192.0.2.10 - - [09/Dec/2026:04:00:00 -0500] "GET /default.aspx HTTP/1.1" 200 120',
+                ('192.0.2.71 - - [09/Dec/2026:04:02:00 -0500] "POST ' + $script:StoredStem + ' HTTP/1.1" 404 1885')))
+        $found = Find-NemesIISLogEvidence -File @($iis, $ncsa) -SinceUtc ([datetime]'2026-12-01')
+        $found.Total | Should -Be 2
+        $found.ByStatus['500'] | Should -Be 1
+        $found.ByStatus['404'] | Should -Be 1
+        $found.ByStatus.ContainsKey('unknown') | Should -BeFalse
+        $found.KnownSources['91.224.92.155'].Requests | Should -Be 1
+        $found.Formats['IIS'] | Should -Be 1
+        $found.Formats['NCSA'] | Should -Be 1
+        $found.Earliest | Should -Not -BeNullOrEmpty
+    }
+}
+
+Describe 'Missing IIS logs' {
+    It 'says why no log could be examined, and flags it in the verdict and the RESULT line' {
+        $root = Join-Path $TestDrive 'nologs'
+        New-Evidence -Root $root -Outcome 'clean'
+        $old = Get-ChildItem -LiteralPath (Join-Path $root 'LogFiles/W3SVC1') -Filter '*.log' | Select-Object -First 1
+        $old.LastWriteTimeUtc = [datetime]'2026-10-01'
+        $config = Join-Path $root 'applicationHost.config'
+        Set-Content -LiteralPath $config -Value ('<configuration><system.applicationHost><sites><site name="A" id="1"><logFile enabled="false" /></site><site name="B" id="2"><logFile logTargetW3C="ETW" /></site><siteDefaults><logFile directory="{0}" /></siteDefaults></sites><log centralLogFileMode="CentralBinary" /></system.applicationHost><system.webServer><globalModules><add name="StaticFileModule" /></globalModules></system.webServer><location path="B/admin"><system.webServer><httpLogging dontLog="true" /></system.webServer></location></configuration>' -f (Join-Path $root 'LogFiles'))
+        $run = Invoke-Check -Root $root
+        $run.Exit | Should -Be 0
+        $run.Report.IisLogsExamined | Should -BeFalse
+        $detail = @($run.Report.Coverage | Where-Object { $_.Source -eq 'IIS logs' })[0].Detail
+        $detail | Should -Match '^Not examined'
+        $detail | Should -Match 'HTTP Logging is not installed'
+        $detail | Should -Match 'disabled for sites: A'
+        $detail | Should -Match 'ETW only, not to files: B'
+        $detail | Should -Match 'switched off for B/admin'
+        $detail | Should -Match 'central binary logging'
+        $detail | Should -Match 'newest log file .* was last written 2026-10-01'
+        $run.Text | Should -Match 'IIS logs were NOT examined'
+        $run.Text | Should -Match 'RESULT: NO_EVIDENCE .*\| IIS logs: not examined'
+    }
+
+    It 'says so when the log folder does not exist' {
+        $root = Join-Path $TestDrive 'nofolder'
+        New-Evidence -Root $root -Outcome 'clean'
+        Remove-Item -LiteralPath (Join-Path $root 'LogFiles') -Recurse -Force
+        $run = Invoke-Check -Root $root
+        @($run.Report.Coverage | Where-Object { $_.Source -eq 'IIS logs' })[0].Detail | Should -Match 'LogFiles does not exist'
+    }
+}
+
+Describe 'Windows Update errors' {
+    It 'explains <Code>' -ForEach @(
+        @{ Code = '0x80072F8F'; Expected = 'date and time, TLS 1.2' }
+        @{ Code = '0x80072ee2'; Expected = 'timed out' }
+        @{ Code = '0x8024002E'; Expected = 'blocked by policy' }
+        @{ Code = '0x80070005'; Expected = 'access was denied' }
+    ) {
+        Get-NemesIISUpdateErrorHint -Text ('Exception from HRESULT: ' + $Code) | Should -Match $Expected
+    }
+
+    It 'adds nothing for an error it does not know' {
+        Get-NemesIISUpdateErrorHint -Text 'Exception from HRESULT: 0x80004005' | Should -Be ''
+        Get-NemesIISUpdateErrorHint -Text 'no code here' | Should -Be ''
     }
 }
 
@@ -305,7 +558,7 @@ Describe 'Collected evidence' {
     }
 
     Context 'from a host that was only attempted' {
-        It 'reports the attempts and tells the reader to patch' {
+        It 'reports the attempts and, without a patch state, asks the reader to confirm the fix' {
             $root = Join-Path $TestDrive 'attempted'
             New-Evidence -Root $root -Outcome 'attempted'
             $run = Invoke-Check -Root $root
@@ -314,7 +567,68 @@ Describe 'Collected evidence' {
             $run.Report.LogRequestTotal | Should -Be 2
             $run.Report.PatchingWillNotRemediate | Should -BeFalse
             $run.Text | Should -Not -Match 'PATCHING WILL NOT FIX'
-            $run.Text | Should -Match 'Patch now'
+            $run.Text | Should -Match 'Confirm the fix is installed'
+            $run.Text | Should -Not -Match 'Patch now'
+        }
+    }
+
+    Context 'run as a remote-management tool would run it' {
+        It 'alerts on a targeted host, an unconfirmed patch state and a compromised host' {
+            $attempted = Join-Path $TestDrive 'rmm-attempted'
+            New-Evidence -Root $attempted -Outcome 'attempted'
+            (Invoke-Check -Root $attempted -Extra @('-Brief', '-ExitCodeMode', 'Attention')).Exit | Should -Be 1
+            $clean = Join-Path $TestDrive 'rmm-clean'
+            New-Evidence -Root $clean -Outcome 'clean'
+            (Invoke-Check -Root $clean -Extra @('-Brief', '-ExitCodeMode', 'Attention')).Exit | Should -Be 6
+            $executed = Join-Path $TestDrive 'rmm-executed'
+            New-Evidence -Root $executed -Outcome 'executed'
+            (Invoke-Check -Root $executed -Extra @('-Brief', '-ExitCodeMode', 'Attention')).Exit | Should -Be 4
+        }
+
+        It 'keeps a heavy report within the budget with the verdict at both ends' {
+            $root = Join-Path $TestDrive 'heavy'
+            New-Evidence -Root $root -Outcome 'executed'
+            Add-HeavyEvidence -Root $root
+            $full = Invoke-Check -Root $root
+            [System.Text.Encoding]::UTF8.GetByteCount($full.Text) | Should -BeGreaterThan 10240
+            $brief = Invoke-Check -Root $root -Extra @('-Brief', '-ExitCodeMode', 'Attention')
+            $brief.Exit | Should -Be 4
+            [System.Text.Encoding]::UTF8.GetByteCount($brief.Text) | Should -BeLessOrEqual 8192
+            $lines = @($brief.Text -split '\r?\n' | Where-Object { $_.Trim() })
+            $lines[0] | Should -Match '^RESULT: COMPROMISED \| exploit requests: 304 \('
+            $lines[-1] | Should -Match '^RESULT: COMPROMISED .*\| coverage: incomplete$'
+            $brief.Text | Should -Match 'PATCHING WILL NOT FIX THIS HOST'
+            $brief.Text | Should -Not -Match 'fixture-heavy-secret'
+            # The compact report fits by itself; dropping lines is only a safety net.
+            $brief.Text | Should -Not -Match 'lines omitted'
+            $brief.Text | Should -Match '\.\.\. and 299 more answered 200'
+            $brief.Text | Should -Match 'Application pool accounts to reset \(30\): .*, and 27 more'
+            $brief.Report.LogRequestTotal | Should -Be 304
+            @($brief.Report.MarkerFiles).Count | Should -Be 41
+        }
+
+        It 'still reaches its verdict when the report file cannot be written' {
+            $root = Join-Path $TestDrive 'unwritable'
+            New-Evidence -Root $root -Outcome 'attempted'
+            $blocker = Join-Path $root 'not-a-folder'
+            Set-Content -LiteralPath $blocker -Value 'a file where a folder should be'
+            $arguments = @('-NoLogo', '-NoProfile', '-File', $script:Check, '-Offline', '-Since', '2026-12-01', '-AspNetTempPath', (Join-Path $root 'Temporary ASP.NET Files'),
+                '-WindowsTempPath', (Join-Path $root 'Temp'), '-AppHostConfigPath', (Join-Path $root 'applicationHost.config'), '-JsonPath', (Join-Path $blocker 'report.json'))
+            $text = (& (Get-Process -Id $PID).Path @arguments *>&1 | Out-String)
+            $LASTEXITCODE | Should -Be 1
+            $text | Should -Match 'The JSON report could not be written'
+            $text | Should -Match 'RESULT: TARGETED'
+        }
+
+        It 'creates a missing folder for the report file' {
+            $root = Join-Path $TestDrive 'newfolder'
+            New-Evidence -Root $root -Outcome 'clean'
+            $target = Join-Path $root 'reports/nested/report.json'
+            $arguments = @('-NoLogo', '-NoProfile', '-File', $script:Check, '-Offline', '-Since', '2026-12-01', '-AspNetTempPath', (Join-Path $root 'Temporary ASP.NET Files'),
+                '-WindowsTempPath', (Join-Path $root 'Temp'), '-AppHostConfigPath', (Join-Path $root 'applicationHost.config'), '-JsonPath', $target)
+            $null = & (Get-Process -Id $PID).Path @arguments *>&1
+            $LASTEXITCODE | Should -Be 0
+            (Get-Content -LiteralPath $target -Raw | ConvertFrom-Json).Verdict | Should -Be 'NO_EVIDENCE'
         }
     }
 
@@ -324,6 +638,9 @@ Describe 'Collected evidence' {
             $LASTEXITCODE | Should -Be 10
             $text | Should -Match 'No verdict was reached'
             $text | Should -Not -Match 'NO EVIDENCE FOUND'
+            $text = (& (Get-Process -Id $PID).Path -NoLogo -NoProfile -File $script:Check -Offline -Brief -ExitCodeMode Attention *>&1 | Out-String)
+            $LASTEXITCODE | Should -Be 10
+            $text | Should -Match 'RESULT: NO VERDICT'
         }
     }
 

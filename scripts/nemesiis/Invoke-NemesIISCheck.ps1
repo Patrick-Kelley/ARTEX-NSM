@@ -9,7 +9,7 @@ attacker who already got in, and it does not un-steal credentials, keys or data.
 evidence of compromise it refuses to patch and tells you to isolate, preserve, rotate and rebuild.
 
 The script is read-only unless -Patch is given. It examines:
-  - IIS logs, for requests on a NemesIIS exploit path and the status the server returned
+  - IIS logs in the W3C, IIS or NCSA format, for requests on a NemesIIS exploit path and the status returned
   - Temporary ASP.NET Files, for pages compiled through the exploit and what the injected code did
   - the Windows Temp directory, for the marker file left by the blind command payload
   - process-creation events, for programs started by the IIS worker process (live hosts only)
@@ -29,7 +29,8 @@ already distrust is worth little. Run elevated; without elevation the result is 
 An authorised scanner that proved the flaw by running a marker payload produces the same evidence;
 confirm who sent the requests before standing down, not after.
 
-The exit code is always the verdict. Whether an update was installed is in the output and the JSON report.
+By default the exit code is the verdict, and whether an update was installed is in the output and the JSON
+report. For a remote-management tool that marks every non-zero exit as a failure, see -ExitCodeMode.
 
 .PARAMETER Days
 How far back to look. Default 30.
@@ -50,7 +51,22 @@ the findings. Never overrides COMPROMISED.
 With -Patch, install this update package instead of searching Windows Update.
 
 .PARAMETER JsonPath
-Also write the full report to this file as JSON.
+Also write the full report to this file as JSON. A missing directory is created. If the file cannot be
+written the run still reaches its verdict and says so.
+
+.PARAMETER Brief
+Print a compact report of at most about 8 KB, for tools that keep only part of a script's output. A RESULT
+line opens and closes the output. If the report would still be longer, lines from the middle are dropped
+and that is stated. Output is held until the end of the run. Use with -JsonPath to keep every detail.
+
+.PARAMETER ExitCodeMode
+Verdict (default): the exit code is the verdict, 0 to 4.
+Attention: for a tool that treats any non-zero exit as a failure, so that no vulnerable host stays silent.
+Exit 0 only when the verdict is NO_EVIDENCE and the host is at or above Microsoft's fixed build. TARGETED,
+SUSPECTED, LIKELY_COMPROMISED and COMPROMISED keep their codes, 1 to 4, whatever the patch state. A
+NO_EVIDENCE host exits 5 when it is below the fixed build, including on the run that installs the update,
+until it restarts and is checked again, and 6 when its patch state could not be confirmed.
+In both modes, 10 means no verdict was reached.
 
 .PARAMETER PassThru
 Also return the report as an object.
@@ -80,6 +96,10 @@ powershell -ExecutionPolicy Bypass -File .\Invoke-NemesIISCheck.ps1 -Patch
 Assess, then install the fix only if no evidence of compromise was found.
 
 .EXAMPLE
+powershell -ExecutionPolicy Bypass -File .\Invoke-NemesIISCheck.ps1 -Brief -ExitCodeMode Attention -JsonPath C:\ProgramData\NemesIIS\report.json
+Run from NinjaOne or another remote-management tool. Changes nothing except writing the report file.
+
+.EXAMPLE
 pwsh -File ./Invoke-NemesIISCheck.ps1 -Offline -IisLogPath ./evidence/LogFiles -AspNetTempPath './evidence/Temporary ASP.NET Files'
 Assess evidence collected from another host.
 
@@ -101,18 +121,25 @@ param(
     [string[]]$IisLogPath,
     [string[]]$AspNetTempPath,
     [string]$WindowsTempPath,
-    [string]$AppHostConfigPath
+    [string]$AppHostConfigPath,
+    [switch]$Brief,
+    [ValidateSet('Verdict', 'Attention')]
+    [string]$ExitCodeMode = 'Verdict'
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$script:NemesIISVersion = '1.0.0'
+$script:NemesIISVersion = '1.1.0'
 $script:NemesIISCve = 'CVE-2026-142748'
 $script:NemesIISAdvisory = 'https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748'
 # Microsoft's Security Updates table for this CVE, revision 2 of 2026-12-09, read on 2026-12-10.
 # A later cumulative update supersedes these packages; the fixed builds remain the test.
 $script:NemesIISFixDate = '2026-12-10'
+# With -Brief, output is held here, each line is shortened, and the whole is kept within a byte budget.
+$script:NemesIISOutput = $null
+$script:NemesIISLineLimit = 0
+$script:NemesIISOutputBudget = 8000
 $script:NemesIISFixTable = @(
     @{ Platform = 'Windows 10 version 1607'; V4 = @('4.6.2', '4.7', '4.7.1', '4.7.2'); Kb = '5134786'; V2Fixed = '2.0.50727.8990'; V4Fixed = '4.7.4152.0' },
     @{ Platform = 'Windows 10 version 1607'; V4 = @('4.8'); Kb = '5137295'; V2Fixed = ''; V4Fixed = '4.8.4813.0' },
@@ -185,6 +212,42 @@ function Test-NemesIISExploitPath {
     return ($why.ToArray() -join ' and ')
 }
 
+function ConvertFrom-NemesIISLegacyLogLine {
+    # Reads a line in the IIS or NCSA log format into the W3C field names used here, or returns $null.
+    # IIS-format times are the server's local time and are converted with this computer's time zone.
+    param([string]$Line)
+    $culture = [System.Globalization.CultureInfo]::InvariantCulture
+    $ncsa = [regex]::Match($Line, '^(\S+) \S+ .*? \[(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}) ([+-])(\d{2})(\d{2})\] "(.*)" (\d{3}|-) \S+\s*$')
+    if ($ncsa.Success) {
+        $when = [datetime]::ParseExact($ncsa.Groups[2].Value, 'dd/MMM/yyyy:HH:mm:ss', $culture)
+        $offset = [int]$ncsa.Groups[4].Value * 60 + [int]$ncsa.Groups[5].Value
+        if ($ncsa.Groups[3].Value -eq '-') { $offset = -$offset }
+        $request = $ncsa.Groups[6].Value
+        $method = ''
+        $space = $request.IndexOf(' ')
+        if ($space -gt 0) { $method = $request.Substring(0, $space); $request = $request.Substring($space + 1) }
+        $request = [regex]::Replace($request, ' HTTP/\d(\.\d)?$', '')
+        $field = @{ 'c-ip' = $ncsa.Groups[1].Value; 'cs-method' = $method; 'cs-uri-stem' = $request.Split('?')[0] }
+        if ($ncsa.Groups[7].Value -ne '-') { $field['sc-status'] = $ncsa.Groups[7].Value }
+        return [pscustomobject]@{ Format = 'NCSA'; Stamp = $when.AddMinutes(-$offset).ToString('yyyy-MM-dd HH:mm:ss'); Field = $field }
+    }
+
+    # Fields are separated by a comma and a space, so a target that contains ", " is rejoined.
+    $parts = $Line.TrimEnd().TrimEnd(',').Split([string[]]@(', '), [System.StringSplitOptions]::None)
+    if ($parts.Length -ge 15 -and $parts[2] -match '^\d{1,2}/\d{1,2}/\d{2,4}$' -and $parts[3] -match '^\d{1,2}:\d{2}:\d{2}$' -and $parts[10] -match '^\d{3}$') {
+        $local = [datetime]::ParseExact(($parts[2] + ' ' + $parts[3]), [string[]]@('M/d/yy H:mm:ss', 'M/d/yyyy H:mm:ss'), $culture, [System.Globalization.DateTimeStyles]::AssumeLocal)
+        $field = @{
+            'c-ip'        = $parts[0]
+            'time-taken'  = $parts[7]
+            'sc-status'   = $parts[10]
+            'cs-method'   = $parts[12]
+            'cs-uri-stem' = ($parts[13..($parts.Length - 2)] -join ', ')
+        }
+        return [pscustomobject]@{ Format = 'IIS'; Stamp = $local.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss'); Field = $field }
+    }
+    return $null
+}
+
 function Find-NemesIISLogEvidence {
     param([string[]]$File, [datetime]$SinceUtc, [int]$MaxDetail = 500)
     $known = @($script:NemesIISKnownSource.Keys | ForEach-Object { [regex]::Escape($_) }) -join '|'
@@ -199,6 +262,7 @@ function Find-NemesIISLogEvidence {
     $examined = 0
     $earliest = $null
     $total = 0
+    $formats = @{}
 
     foreach ($path in $File) {
         $stream = $null
@@ -229,15 +293,27 @@ function Find-NemesIISLogEvidence {
                 $interesting = $prefilter.IsMatch($line)
                 if (-not $first -and -not $interesting) { continue }
 
-                $parts = $line.Split(' ')
                 $field = @{}
-                foreach ($name in @('date', 'time', 'cs-uri-stem', 'c-ip', 'sc-status', 'time-taken', 'cs-method', 's-sitename', $forwardedField)) {
-                    if ($null -ne $name -and $index.ContainsKey($name) -and $index[$name] -lt $parts.Length) { $field[$name] = $parts[$index[$name]] }
-                }
                 $stamp = ''
-                if ($field.ContainsKey('date') -and $field.ContainsKey('time')) { $stamp = $field['date'] + ' ' + $field['time'] }
+                $format = 'unrecognised'
+                if ($index.Count -gt 0) {
+                    $format = 'W3C'
+                    $parts = $line.Split(' ')
+                    foreach ($name in @('date', 'time', 'cs-uri-stem', 'c-ip', 'sc-status', 'time-taken', 'cs-method', 's-sitename', $forwardedField)) {
+                        if ($null -ne $name -and $index.ContainsKey($name) -and $index[$name] -lt $parts.Length) { $field[$name] = $parts[$index[$name]] }
+                    }
+                    if ($field.ContainsKey('date') -and $field.ContainsKey('time')) { $stamp = $field['date'] + ' ' + $field['time'] }
+                } else {
+                    $legacy = ConvertFrom-NemesIISLegacyLogLine -Line $line
+                    if ($null -ne $legacy) {
+                        $format = $legacy.Format
+                        $field = $legacy.Field
+                        $stamp = $legacy.Stamp
+                    }
+                }
                 if ($first) {
                     $first = $false
+                    $formats[$format] = 1 + [int]$formats[$format]
                     if ($stamp -ne '' -and ($null -eq $earliest -or [string]::CompareOrdinal($stamp, $earliest) -lt 0)) { $earliest = $stamp }
                     if (-not $interesting) { continue }
                 }
@@ -312,6 +388,7 @@ function Find-NemesIISLogEvidence {
         Lines         = $lines
         Earliest      = $earliest
         Unreadable    = $unreadable.ToArray()
+        Formats       = $formats
     }
 }
 
@@ -447,6 +524,15 @@ function Get-NemesIISConfiguration {
     if ($null -ne $central -and $central.GetAttribute('directory') -ne '') { $logs.Add((& $expand $central.GetAttribute('directory'))) }
 
     $sites = New-Object System.Collections.Generic.List[object]
+    $notLogged = New-Object System.Collections.Generic.List[string]
+    $toEtw = New-Object System.Collections.Generic.List[string]
+    $custom = New-Object System.Collections.Generic.List[string]
+    $setting = {
+        param($node, $name)
+        if ($null -ne $node -and $node.HasAttribute($name)) { return $node.GetAttribute($name) }
+        if ($null -ne $default -and $default.HasAttribute($name)) { return $default.GetAttribute($name) }
+        return ''
+    }
     foreach ($site in $document.SelectNodes('/configuration/system.applicationHost/sites/site')) {
         $bindings = @($site.SelectNodes('bindings/binding') | ForEach-Object { $_.GetAttribute('protocol') + ' ' + $_.GetAttribute('bindingInformation') })
         $paths = New-Object System.Collections.Generic.List[string]
@@ -457,6 +543,9 @@ function Get-NemesIISConfiguration {
         }
         $log = $site.SelectSingleNode('logFile')
         if ($null -ne $log -and $log.GetAttribute('directory') -ne '') { $logs.Add((& $expand $log.GetAttribute('directory'))) }
+        if ((& $setting $log 'enabled') -eq 'false') { $notLogged.Add($site.GetAttribute('name')) }
+        if ((& $setting $log 'logTargetW3C') -eq 'ETW') { $toEtw.Add($site.GetAttribute('name')) }
+        if ((& $setting $log 'logFormat') -eq 'Custom') { $custom.Add($site.GetAttribute('name')) }
         $sites.Add([pscustomobject]@{
                 Name            = $site.GetAttribute('name')
                 Id              = $site.GetAttribute('id')
@@ -465,10 +554,27 @@ function Get-NemesIISConfiguration {
                 PathAccounts    = @($accounts.ToArray() | Select-Object -Unique)
             })
     }
+    # Settings that leave no request log this script can read.
+    $notes = New-Object System.Collections.Generic.List[string]
+    $modules = @($document.SelectNodes('/configuration/system.webServer/globalModules/add') | ForEach-Object { $_.GetAttribute('name') })
+    if ($modules.Count -gt 0 -and $modules -notcontains 'HttpLoggingModule') { $notes.Add('IIS HTTP Logging is not installed (no HttpLoggingModule), so IIS writes no request logs') }
+    $http = $document.SelectSingleNode('/configuration/system.webServer/httpLogging')
+    if ($null -ne $http -and $http.GetAttribute('dontLog') -eq 'true') { $notes.Add('request logging is switched off for the whole server (httpLogging dontLog)') }
+    foreach ($location in $document.SelectNodes('/configuration/location')) {
+        $off = $location.SelectSingleNode('system.webServer/httpLogging')
+        if ($null -ne $off -and $off.GetAttribute('dontLog') -eq 'true') { $notes.Add(('request logging is switched off for {0}' -f $location.GetAttribute('path'))) }
+    }
+    if ($notLogged.Count -gt 0) { $notes.Add(('logging is disabled for sites: {0}' -f ($notLogged.ToArray() -join ', '))) }
+    if ($toEtw.Count -gt 0) { $notes.Add(('sites that log to ETW only, not to files: {0}' -f ($toEtw.ToArray() -join ', '))) }
+    if ($custom.Count -gt 0) { $notes.Add(('sites with a custom log format, whose files may not be found or read: {0}' -f ($custom.ToArray() -join ', '))) }
+    $central = $document.SelectSingleNode('/configuration/system.applicationHost/log')
+    if ($null -ne $central -and $central.GetAttribute('centralLogFileMode') -eq 'CentralBinary') { $notes.Add('central binary logging is on; its .ibl files cannot be read by this script') }
+
     return [pscustomobject]@{
         AppPools       = $pools.ToArray()
         Sites          = $sites.ToArray()
         LogDirectories = @($logs.ToArray() | Select-Object -Unique)
+        LoggingNotes   = $notes.ToArray()
     }
 }
 
@@ -612,6 +718,63 @@ function Get-NemesIISPatchRefusal {
     return ''
 }
 
+function Get-NemesIISPatchAdvice {
+    # What the reader should do about the update, from the patch state read on this host.
+    param($HostState)
+    if ($null -eq $HostState) { return 'unknown' }
+    $state = $HostState.Patch.State
+    if ($state -eq 'Vulnerable') {
+        # A .NET update replaces its files at restart, so an installed update still reads as below the fix until then.
+        if ($HostState.PendingReboot) { return 'restart-check' }
+        return 'install'
+    }
+    if ($state -eq 'Patched') {
+        if ($HostState.PendingReboot) { return 'restart' }
+        return 'patched'
+    }
+    return 'unknown'
+}
+
+function Get-NemesIISExitCode {
+    # Attention follows the rules of a fleet deployment: evidence outranks patch state, and only a
+    # patched host with no evidence is silent.
+    param([string]$Verdict, [string]$Mode, [string]$PatchState)
+    $codes = @{ 'NO_EVIDENCE' = 0; 'TARGETED' = 1; 'SUSPECTED' = 2; 'LIKELY_COMPROMISED' = 3; 'COMPROMISED' = 4 }
+    if ($Mode -eq 'Attention' -and $Verdict -eq 'NO_EVIDENCE') {
+        if ($PatchState -eq 'Patched') { return 0 }
+        if ($PatchState -eq 'Vulnerable') { return 5 }
+        return 6
+    }
+    return $codes[$Verdict]
+}
+
+function Format-NemesIISSummary {
+    # One line that carries the verdict, the counts and the patch state.
+    param($Report)
+    $parts = New-Object System.Collections.Generic.List[string]
+    $parts.Add('RESULT: ' + $Report.Verdict)
+    $statuses = @($Report.LogRequestsByStatus.Keys | Sort-Object | ForEach-Object { '{0} x {1}' -f $Report.LogRequestsByStatus[$_], $_ }) -join ', '
+    if ($statuses) { $parts.Add(('exploit requests: {0} ({1})' -f $Report.LogRequestTotal, $statuses)) } else { $parts.Add('exploit requests: 0') }
+    $parts.Add(('compiled pages: {0}' -f @($Report.CompiledArtifacts).Count))
+    $parts.Add(('marker files: {0}' -f @($Report.MarkerFiles).Count))
+    if ($Report.Mode -eq 'live') { $parts.Add(('shells from IIS: {0}' -f @($Report.StartedPrograms | Where-Object { $_.Shell }).Count)) }
+    $advice = Get-NemesIISPatchAdvice -HostState $Report.HostState
+    if ($advice -eq 'install') { $parts.Add(('patch: VULNERABLE, needs KB{0}' -f ($Report.HostState.Patch.RequiredKb -join ', KB'))) }
+    elseif ($advice -eq 'restart-check') { $parts.Add('patch: below fixed build, restart pending') }
+    elseif ($advice -eq 'restart') { $parts.Add('patch: fix installed, restart pending') }
+    elseif ($advice -eq 'patched') { $parts.Add('patch: fix installed') }
+    elseif ($null -eq $Report.HostState) { $parts.Add('patch: not read') }
+    else { $parts.Add(('patch: {0}' -f $Report.HostState.Patch.State)) }
+    if ($null -ne $Report.Patch) {
+        if ($Report.Patch.Succeeded) { $parts.Add('install: done, restart required') }
+        elseif ($Report.Patch.Attempted) { $parts.Add('install: FAILED') }
+        else { $parts.Add('install: not done') }
+    }
+    if (-not $Report.IisLogsExamined) { $parts.Add('IIS logs: not examined') }
+    if ($Report.CoverageIncomplete) { $parts.Add('coverage: incomplete') }
+    return ($parts.ToArray() -join ' | ')
+}
+
 function Get-NemesIISRegistryValue {
     param([string]$Path, [string]$Name)
     try {
@@ -753,9 +916,29 @@ function Find-NemesIISProcessEvidence {
     return [pscustomobject]@{ Events = $events.ToArray(); Coverage = $coverage.ToArray() }
 }
 
+function Get-NemesIISUpdateErrorHint {
+    # Plain-language causes for common Windows Update and WSUS errors found in a message.
+    param([string]$Text)
+    $hints = @{
+        '80072F8F' = 'a secure connection to the update server failed. Check the server''s date and time, TLS 1.2 support and root certificates'
+        '80072EE2' = 'the connection to the update server timed out. Check network access and the proxy'
+        '80072EFD' = 'the update server could not be reached. Check the firewall, the proxy and network access'
+        '80072EE7' = 'the update server''s name could not be resolved. Check DNS'
+        '8024402C' = 'the update server''s name could not be resolved. Check DNS and the proxy settings'
+        '80244022' = 'the update server answered that it is unavailable (HTTP 503). Try again later, or check the WSUS server'
+        '8024002E' = 'access to Windows Update is blocked by policy. Approve the update in WSUS, or pass a package with -MsuPath'
+        '80070005' = 'access was denied. Run as SYSTEM or from an elevated session'
+    }
+    $found = [regex]::Match([string]$Text, '0x([0-9A-Fa-f]{8})')
+    if (-not $found.Success) { return '' }
+    $code = $found.Groups[1].Value.ToUpperInvariant()
+    if ($hints.ContainsKey($code)) { return ('Likely cause: ' + $hints[$code] + '.') }
+    return ''
+}
+
 function Install-NemesIISUpdate {
     [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
-    param([string[]]$Kb, [string]$MsuPath)
+    param([string[]]$Kb, [string]$MsuPath, [bool]$RestartPending)
     $outcome = [ordered]@{ Attempted = $false; Succeeded = $false; RebootRequired = $false; Detail = ''; Installed = @() }
 
     if ($MsuPath) {
@@ -788,6 +971,7 @@ function Install-NemesIISUpdate {
     }
     if ($wanted.Count -eq 0) {
         $outcome.Detail = 'Windows Update offers no matching update. If this host uses WSUS, approve KB' + ($Kb -join ', KB') + ', or download the package from the Microsoft Update Catalog and pass it with -MsuPath.'
+        if ($RestartPending) { $outcome.Detail = 'Windows Update offers no matching update, and a restart is pending: the update may already be installed. Restart, then run this check again. If the build is still low, approve KB' + ($Kb -join ', KB') + ' in WSUS or pass the package with -MsuPath.' }
         return [pscustomobject]$outcome
     }
 
@@ -797,20 +981,68 @@ function Install-NemesIISUpdate {
     foreach ($update in $wanted) { if (-not $update.EulaAccepted) { $update.AcceptEula() } }
     $downloader = $session.CreateUpdateDownloader()
     $downloader.Updates = $wanted
-    [void]$downloader.Download()
+    $results = @{ 0 = 'not started'; 1 = 'in progress'; 2 = 'success'; 3 = 'succeeded with errors'; 4 = 'failed'; 5 = 'aborted' }
+    $download = $downloader.Download()
+    if ($download.ResultCode -ne 2) {
+        $errorCode = '0x{0:X8}' -f [int]$download.HResult
+        $outcome.Detail = ('The update was NOT installed: the download returned result code {0} ({1}), error {2}. {3}' -f $download.ResultCode, $results[[int]$download.ResultCode], $errorCode, (Get-NemesIISUpdateErrorHint -Text $errorCode)).Trim()
+        return [pscustomobject]$outcome
+    }
     $installer = $session.CreateUpdateInstaller()
     $installer.Updates = $wanted
     $result = $installer.Install()
     $outcome.Installed = $titles
     $outcome.RebootRequired = [bool]$result.RebootRequired
     $outcome.Succeeded = ($result.ResultCode -eq 2)
-    $outcome.Detail = ('Windows Update returned result code {0} (2 is success).' -f $result.ResultCode)
+    $outcome.Detail = ('Windows Update returned result code {0} ({1}).' -f $result.ResultCode, $results[[int]$result.ResultCode])
+    if (-not $outcome.Succeeded -and [int]$result.HResult -ne 0) {
+        $errorCode = '0x{0:X8}' -f [int]$result.HResult
+        $outcome.Detail = ('{0} Error {1}. {2}' -f $outcome.Detail, $errorCode, (Get-NemesIISUpdateErrorHint -Text $errorCode)).Trim()
+    }
     return [pscustomobject]$outcome
 }
 
 function Write-NemesIISLine {
     param([string]$Text = '', [string]$Color = '')
+    if ($script:NemesIISLineLimit -gt 0 -and $Text.Length -gt $script:NemesIISLineLimit) { $Text = $Text.Substring(0, $script:NemesIISLineLimit - 3) + '...' }
+    if ($null -ne $script:NemesIISOutput) { $script:NemesIISOutput.Add(@($Text, $Color)); return }
     if ($Color -ne '') { Write-Host $Text -ForegroundColor $Color } else { Write-Host $Text }
+}
+
+function Write-NemesIISHeld {
+    # Writes held output. Beyond the budget it keeps the start and the end, which carry the verdict.
+    param([int]$Budget)
+    $held = $script:NemesIISOutput
+    $script:NemesIISOutput = $null
+    if ($null -eq $held) { return }
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $size = New-Object 'int[]' $held.Count
+    $total = 0
+    for ($index = 0; $index -lt $held.Count; $index++) {
+        $size[$index] = $utf8.GetByteCount([string]$held[$index][0]) + 2
+        $total += $size[$index]
+    }
+    $keep = New-Object 'bool[]' $held.Count
+    if ($total -le $Budget) {
+        for ($index = 0; $index -lt $held.Count; $index++) { $keep[$index] = $true }
+    } else {
+        $room = $Budget - 200
+        $tail = [int]($room * 0.4)
+        $used = 0
+        for ($index = $held.Count - 1; $index -ge 0 -and $used + $size[$index] -le $tail; $index--) { $keep[$index] = $true; $used += $size[$index] }
+        for ($index = 0; $index -lt $held.Count -and -not $keep[$index] -and $used + $size[$index] -le $room; $index++) { $keep[$index] = $true; $used += $size[$index] }
+    }
+    $dropped = 0
+    for ($index = 0; $index -lt $held.Count; $index++) {
+        if (-not $keep[$index]) {
+            $dropped++
+            if ($index + 1 -lt $held.Count -and $keep[$index + 1]) {
+                Write-Host ('[... {0} lines omitted to keep the output within {1} bytes. Use -JsonPath for the full report ...]' -f $dropped, $Budget) -ForegroundColor 'Yellow'
+            }
+            continue
+        }
+        if ($held[$index][1] -ne '') { Write-Host $held[$index][0] -ForegroundColor $held[$index][1] } else { Write-Host $held[$index][0] }
+    }
 }
 
 function Write-NemesIISBanner {
@@ -874,16 +1106,36 @@ function Invoke-NemesIISAssessment {
         }
     }
     $logs = Find-NemesIISLogEvidence -File $logFiles.ToArray() -SinceUtc $SinceUtc
+    $loggingNotes = @()
+    if ($null -ne $configuration) { $loggingNotes = @($configuration.LoggingNotes) }
     if ($logRoots.Count -eq 0) {
-        & $note 'IIS logs' 'unavailable' 'No log location was given or found.'
+        & $note 'IIS logs' 'unavailable' (@('Not examined: no log location was given or found.') + $loggingNotes -join ' ')
     } elseif ($logs.FilesExamined -eq 0) {
-        & $note 'IIS logs' 'unavailable' ('No log files modified since {0} UTC under: {1}' -f $SinceUtc.ToString('yyyy-MM-dd HH:mm'), ($logRoots -join '; '))
+        $why = New-Object System.Collections.Generic.List[string]
+        foreach ($item in $loggingNotes) { $why.Add($item) }
+        foreach ($root in $logRoots) {
+            if (Test-Path -LiteralPath $root -PathType Leaf) { continue }
+            if (-not (Test-Path -LiteralPath $root -PathType Container)) { $why.Add(('{0} does not exist' -f $root)); continue }
+            $newest = @(Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1)
+            if ($newest.Count -gt 0) { $why.Add(('the newest log file under {0} was last written {1} UTC, before the period' -f $root, $newest[0].LastWriteTimeUtc.ToString('yyyy-MM-dd HH:mm'))) }
+            elseif (@(Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.ibl' -ErrorAction SilentlyContinue | Select-Object -First 1).Count -gt 0) { $why.Add(('{0} holds only binary .ibl logs, which this script cannot read' -f $root)) }
+            else { $why.Add(('{0} holds no .log files' -f $root)) }
+        }
+        & $note 'IIS logs' 'unavailable' ('Not examined: no log file was written since {0} UTC. {1}.' -f $SinceUtc.ToString('yyyy-MM-dd HH:mm'), (($why.ToArray() -join '; ') -replace '^(.)', { $_.Groups[1].Value.ToUpperInvariant() }))
     } else {
         $status = 'examined'
         if ($logs.Unreadable.Count -gt 0) { $status = 'partial' }
         $from = $logs.Earliest
         if (-not $from) { $from = 'an unknown time' }
-        & $note 'IIS logs' $status ('files read: {0}, lines: {1}, earliest entry: {2} UTC, files that could not be read: {3}.' -f $logs.FilesExamined, $logs.Lines, $from, $logs.Unreadable.Count)
+        $detail = 'files read: {0}, lines: {1}, earliest entry: {2} UTC, files that could not be read: {3}.' -f $logs.FilesExamined, $logs.Lines, $from, $logs.Unreadable.Count
+        $kinds = @($logs.Formats.Keys | Where-Object { $_ -ne 'W3C' })
+        if ($kinds.Count -gt 0) {
+            $detail += ' Formats: ' + (@($logs.Formats.Keys | Sort-Object | ForEach-Object { '{0} {1}' -f $_, $logs.Formats[$_] }) -join ', ') + '.'
+            if ($logs.Formats.ContainsKey('IIS')) { $detail += ' IIS-format times are local and were converted with this computer''s time zone.' }
+            if ($logs.Formats.ContainsKey('unrecognised')) { $detail += ' In unrecognised files the status and time of a request cannot be read.' }
+        }
+        if ($loggingNotes.Count -gt 0) { $detail += ' Also: ' + ($loggingNotes -join '; ') + '.' }
+        & $note 'IIS logs' $status $detail
     }
 
     # Compiled pages
@@ -962,6 +1214,7 @@ function Invoke-NemesIISAssessment {
         Elevated                  = $Elevated
         SinceUtc                  = $SinceUtc.ToString('yyyy-MM-dd HH:mm:ss')
         Verdict                   = $verdict
+        IisLogsExamined           = ($logs.FilesExamined -gt 0)
         PatchingWillNotRemediate  = ($verdict -eq 'COMPROMISED' -or $verdict -eq 'LIKELY_COMPROMISED')
         CoverageIncomplete        = $incomplete
         Coverage                  = $coverage.ToArray()
@@ -980,10 +1233,21 @@ function Invoke-NemesIISAssessment {
     }
 }
 
+function Write-NemesIISList {
+    # Writes up to Limit items and says how many were left out.
+    param([object[]]$Item, [int]$Limit, [scriptblock]$Line, [string]$Rest)
+    $all = @($Item)
+    foreach ($entry in @($all | Select-Object -First $Limit)) { & $Line $entry }
+    if ($all.Count -gt $Limit) { Write-NemesIISLine -Text ('    ... and {0} more {1}. Use -JsonPath for all of them.' -f ($all.Count - $Limit), $Rest) }
+}
+
 function Write-NemesIISReport {
-    param($Report)
+    param($Report, [switch]$Brief)
     $verdict = $Report.Verdict
-    Write-NemesIISLine
+    $limit = 20
+    if ($Brief) { $limit = 3 }
+    $advice = Get-NemesIISPatchAdvice -HostState $Report.HostState
+    Write-NemesIISLine -Text (Format-NemesIISSummary -Report $Report)
     Write-NemesIISLine -Text ('{0}  {1}  host {2}  {3} mode  looking back to {4} UTC' -f $Report.Tool, $Report.Cve, $Report.Computer, $Report.Mode, $Report.SinceUtc)
     Write-NemesIISLine
 
@@ -1009,14 +1273,21 @@ function Write-NemesIISReport {
             'If the host is compromised, patching will not fix it.'
         )
     } elseif ($verdict -eq 'TARGETED') {
+        $next = 'Confirm the fix is installed. Every attempt on an unpatched host is one request from success.'
+        if ($advice -eq 'install') { $next = 'Patch now. Every attempt on an unpatched host is one request from success.' }
+        elseif ($advice -eq 'restart-check') { $next = 'A restart is pending. Restart, then check again; install the update if the build is still low.' }
+        elseif ($advice -eq 'restart') { $next = 'The fix is installed but waits for a restart. Restart now; until then the old code runs.' }
+        elseif ($advice -eq 'patched') { $next = 'This host has Microsoft''s fix installed, so these requests would now fail.' }
         Write-NemesIISBanner -Color 'Yellow' -Line @(
             'VERDICT: TARGETED. Exploit requests were logged; none is known to have run.',
-            'Patch now. Every attempt on an unpatched host is one request from success.'
+            $next
         )
     } else {
+        $limits = 'This is not proof of a clean host. See coverage below.'
+        if (-not $Report.IisLogsExamined) { $limits = 'IIS logs were NOT examined, so exploit requests could not be checked. See coverage below.' }
         Write-NemesIISBanner -Color 'Green' -Line @(
             'VERDICT: NO EVIDENCE FOUND in what could be examined.',
-            'This is not proof of a clean host. See coverage below.'
+            $limits
         )
     }
 
@@ -1030,33 +1301,34 @@ function Write-NemesIISReport {
         Write-NemesIISLine -Text ('  IIS logs: requests on an exploit path: {0}, by status: {1}' -f $Report.LogRequestTotal, $counts)
         Write-NemesIISLine -Text '    In the incident 200 meant the injected page compiled and ran, 404 a wrong build and 500 a failed attempt.'
         if ($Report.LogRequestsByStatus.ContainsKey('unknown')) { Write-NemesIISLine -Text '    Some log lines carry no status, so whether those requests ran is unknown.' -Color 'Yellow' }
-        foreach ($request in @($executed | Select-Object -First 20)) {
+        Write-NemesIISList -Item $executed -Limit $limit -Rest 'answered 200' -Line {
+            param($request)
             $source = $request.Client
             if ($request.Forwarded) { $source = $request.Forwarded + ' via ' + $request.Client }
             Write-NemesIISLine -Text ('    RAN  {0}  from {1}  {2} ms  {3}' -f $request.TimeUtc, $source, $request.TimeTakenMs, $request.Capability) -Color 'Red'
             Write-NemesIISLine -Text ('         {0}' -f $request.Path)
         }
-        if ($executed.Count -gt 20) { Write-NemesIISLine -Text ('    ... and {0} more answered 200. Use -JsonPath for all of them.' -f ($executed.Count - 20)) }
     }
     if ($Report.CompiledArtifacts.Count -eq 0) {
         Write-NemesIISLine -Text '  Compiled pages: none carrying NemesIIS indicators.'
     } else {
         Write-NemesIISLine -Text ('  Compiled pages: {0} showing a page compiled through the exploit.' -f $Report.CompiledArtifacts.Count) -Color 'Red'
-        foreach ($artifact in @($Report.CompiledArtifacts | Select-Object -First 20)) {
+        Write-NemesIISList -Item $Report.CompiledArtifacts -Limit $limit -Rest 'compiled pages' -Line {
+            param($artifact)
             Write-NemesIISLine -Text ('    {0}  [{1}]  {2}' -f $artifact.CreatedUtc, $artifact.Indicators, $artifact.Capability)
             Write-NemesIISLine -Text ('         {0}' -f $artifact.Path)
         }
     }
     if ($Report.MarkerFiles.Count -gt 0) {
         Write-NemesIISLine -Text ('  Marker files: {0} named like the blind command payload''s output.' -f $Report.MarkerFiles.Count) -Color 'Yellow'
-        foreach ($file in $Report.MarkerFiles) { Write-NemesIISLine -Text ('    {0}  {1} bytes  {2}' -f $file.CreatedUtc, $file.Bytes, $file.Path) }
+        Write-NemesIISList -Item $Report.MarkerFiles -Limit $limit -Rest 'marker files' -Line { param($file) Write-NemesIISLine -Text ('    {0}  {1} bytes  {2}' -f $file.CreatedUtc, $file.Bytes, $file.Path) }
     } else {
         Write-NemesIISLine -Text '  Marker files: none.'
     }
     $shells = @($Report.StartedPrograms | Where-Object { $_.Shell })
     if ($shells.Count -gt 0) {
         Write-NemesIISLine -Text ('  Started programs: shells or reconnaissance tools started by the IIS worker process: {0}.' -f $shells.Count) -Color 'Yellow'
-        foreach ($program in @($shells | Select-Object -First 30)) { Write-NemesIISLine -Text ('    {0}  {1}  {2}' -f $program.TimeUtc, $program.User, $(if ($program.CommandLine) { $program.CommandLine } else { $program.Image })) }
+        Write-NemesIISList -Item $shells -Limit $limit -Rest 'started programs' -Line { param($program) Write-NemesIISLine -Text ('    {0}  {1}  {2}' -f $program.TimeUtc, $program.User, $(if ($program.CommandLine) { $program.CommandLine } else { $program.Image })) }
     } elseif ($Report.Mode -eq 'live') {
         Write-NemesIISLine -Text '  Started programs: no shell or reconnaissance tool started by the IIS worker process in the recorded events.'
     }
@@ -1079,16 +1351,28 @@ function Write-NemesIISReport {
         Write-NemesIISLine -Text 'TREAT AS EXPOSED: everything the web server''s identity could read' -Color 'Cyan'
         Write-NemesIISLine -Text '  Depending on the worker process''s privileges, injected code can read application pool passwords,'
         Write-NemesIISLine -Text '  configuration and certificate files, use the ASP.NET machine key and request cloud instance credentials.'
+        $pools = @()
+        $accounts = @()
         if ($null -ne $Report.Configuration) {
-            foreach ($pool in @($Report.Configuration.AppPools | Where-Object { $_.UserName })) {
-                Write-NemesIISLine -Text ('  Application pool account to reset: {0} (pool {1})' -f $pool.UserName, $pool.Name)
-            }
-            foreach ($site in $Report.Configuration.Sites) {
-                foreach ($account in $site.PathAccounts) { Write-NemesIISLine -Text ('  Content access account to reset: {0} (site {1})' -f $account, $site.Name) }
-            }
+            $pools = @($Report.Configuration.AppPools | Where-Object { $_.UserName } | ForEach-Object { '{0} (pool {1})' -f $_.UserName, $_.Name })
+            $accounts = @($Report.Configuration.Sites | ForEach-Object { $site = $_; @($site.PathAccounts) | ForEach-Object { '{0} (site {1})' -f $_, $site.Name } })
         }
-        foreach ($file in $Report.SecretFiles) { Write-NemesIISLine -Text ('  Secrets to rotate ({0}): {1}' -f $file.Holds, $file.Path) }
-        foreach ($certificate in $Report.Certificates) { Write-NemesIISLine -Text ('  Certificate to reissue: {0}  {1}' -f $certificate.Thumbprint, $certificate.Subject) }
+        $secrets = @($Report.SecretFiles | ForEach-Object { '{0} ({1})' -f $_.Path, $_.Holds })
+        $certificates = @($Report.Certificates | ForEach-Object { '{0}  {1}' -f $_.Thumbprint, $_.Subject })
+        if ($Brief) {
+            foreach ($group in @(@('Application pool accounts to reset', $pools), @('Content access accounts to reset', $accounts), @('Files holding secrets to rotate', $secrets), @('Certificates to reissue', $certificates))) {
+                $names = @($group[1])
+                if ($names.Count -eq 0) { continue }
+                $more = ''
+                if ($names.Count -gt 3) { $more = ', and {0} more' -f ($names.Count - 3) }
+                Write-NemesIISLine -Text ('  {0} ({1}): {2}{3}' -f $group[0], $names.Count, (@($names | Select-Object -First 3) -join '; '), $more)
+            }
+        } else {
+            foreach ($name in $pools) { Write-NemesIISLine -Text ('  Application pool account to reset: ' + $name) }
+            foreach ($name in $accounts) { Write-NemesIISLine -Text ('  Content access account to reset: ' + $name) }
+            foreach ($name in $secrets) { Write-NemesIISLine -Text ('  Secrets to rotate: ' + $name) }
+            foreach ($name in $certificates) { Write-NemesIISLine -Text ('  Certificate to reissue: ' + $name) }
+        }
         Write-NemesIISLine -Text '  Also: ASP.NET machine keys, including auto-generated ones; any cloud instance role credentials;'
         Write-NemesIISLine -Text '  service and database accounts used by the applications; anything else those accounts can reach.'
     }
@@ -1108,7 +1392,7 @@ function Write-NemesIISReport {
         if ($state.Patch.State -eq 'Patched') { Write-NemesIISLine -Text '  State: at or above Microsoft''s fixed builds.' -Color 'Green' }
         elseif ($state.Patch.State -eq 'Vulnerable') { Write-NemesIISLine -Text ('  State: VULNERABLE. Needs KB{0} or a later .NET Framework cumulative update, then a restart.' -f ($state.Patch.RequiredKb -join ', KB')) -Color 'Red' }
         else { Write-NemesIISLine -Text ('  State: {0}. {1}' -f $state.Patch.State, $state.Patch.Detail) -Color 'Yellow' }
-        if ($state.PendingReboot) { Write-NemesIISLine -Text '  A restart is pending. Updated files do not protect running applications until the host restarts.' -Color 'Yellow' }
+        if ($state.PendingReboot) { Write-NemesIISLine -Text '  A restart is pending. A .NET update replaces its files and protects running applications only after it.' -Color 'Yellow' }
         if (-not $state.IisInstalled) { Write-NemesIISLine -Text '  IIS is not installed. Microsoft states that other applications using ASP.NET runtime compilation are affected too.' }
         Write-NemesIISLine -Text ('  Fix data: {0}, as read on {1}. Check it for later revisions.' -f $script:NemesIISAdvisory, $script:NemesIISFixDate)
     }
@@ -1130,23 +1414,50 @@ function Write-NemesIISReport {
         Write-NemesIISLine -Text '     requests that ran took over a second and failures took milliseconds.'
         Write-NemesIISLine -Text '  3. If any 200 is not explained, the host is compromised: preserve evidence, rotate everything listed'
         Write-NemesIISLine -Text '     above, and rebuild. Patching will not fix it.'
-        Write-NemesIISLine -Text '  4. Only if every 200 is explained: patch at once with -Patch -Force, then restart.'
+        if ($advice -eq 'patched') { Write-NemesIISLine -Text '  4. Only if every 200 is explained can this host be trusted. It already has the fix.' }
+        elseif ($advice -eq 'restart') { Write-NemesIISLine -Text '  4. Only if every 200 is explained: restart to finish installing the fix.' }
+        elseif ($advice -eq 'restart-check') { Write-NemesIISLine -Text '  4. Only if every 200 is explained: restart, then run this check again to confirm the fix.' }
+        elseif ($advice -eq 'install') { Write-NemesIISLine -Text '  4. Only if every 200 is explained: patch at once with -Patch -Force, then restart.' }
+        else { Write-NemesIISLine -Text '  4. Only if every 200 is explained: make sure the fix is installed, then restart.' }
         Write-NemesIISLine
         Write-NemesIISBanner -Color 'Red' -Line @('IF THIS HOST IS COMPROMISED, PATCHING WILL NOT FIX IT. Explain every 200 before you patch.')
     } elseif ($verdict -eq 'SUSPECTED') {
         Write-NemesIISLine -Text '  1. Investigate the findings above before trusting this host. If they hold up, treat it as compromised:'
         Write-NemesIISLine -Text '     patching will not fix it, and it must be isolated, its secrets rotated and the host rebuilt.'
-        Write-NemesIISLine -Text '  2. If they are explained, patch at once and restart.'
-    } else {
+        if ($advice -eq 'patched') { Write-NemesIISLine -Text '  2. If they are explained, no update is needed: this host already has the fix.' }
+        elseif ($advice -eq 'restart') { Write-NemesIISLine -Text '  2. If they are explained, restart to finish installing the fix.' }
+        elseif ($advice -eq 'restart-check') { Write-NemesIISLine -Text '  2. If they are explained, restart, then run this check again to confirm the fix.' }
+        elseif ($advice -eq 'install') { Write-NemesIISLine -Text '  2. If they are explained, patch at once and restart.' }
+        else { Write-NemesIISLine -Text '  2. If they are explained, make sure the fix is installed and the host restarted.' }
+    } elseif ($advice -eq 'install') {
         Write-NemesIISLine -Text '  1. Install the update and restart. Run this script with -Patch, or use your normal update process.'
         Write-NemesIISLine -Text '  2. Run this script again after the restart to confirm the fixed build.'
         Write-NemesIISLine -Text '  3. Keep watching. Patching protects from now on; it says nothing about what happened before.'
+    } elseif ($advice -eq 'restart-check') {
+        Write-NemesIISLine -Text '  1. Restart this host. A .NET update replaces its files at restart, so one may already be installed.'
+        Write-NemesIISLine -Text '  2. Run this script again after the restart. If the build is still below the fix, install the update.'
+        Write-NemesIISLine -Text '  3. Keep watching. The fix protects from now on; it says nothing about what happened before.'
+    } elseif ($advice -eq 'restart') {
+        Write-NemesIISLine -Text '  1. Restart this host to finish installing the fix. Until then running applications use the vulnerable code.'
+        Write-NemesIISLine -Text '  2. Run this script again after the restart to confirm.'
+        Write-NemesIISLine -Text '  3. Keep watching. The fix protects from now on; it says nothing about what happened before.'
+    } elseif ($advice -eq 'patched') {
+        Write-NemesIISLine -Text '  1. Nothing to install: this host is at or above Microsoft''s fixed build.'
+        Write-NemesIISLine -Text '  2. Keep watching. The fix protects from now on; it says nothing about what happened before it was installed.'
+    } else {
+        Write-NemesIISLine -Text '  1. Confirm on the host that the fix is installed and the host restarted. This run could not read the patch state.'
+        Write-NemesIISLine -Text '  2. Keep watching. The fix protects from now on; it says nothing about what happened before.'
     }
     Write-NemesIISLine
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    $exitCode = 10
+    $finalCode = 10
+    $report = $null
+    if ($Brief) {
+        $script:NemesIISOutput = New-Object System.Collections.Generic.List[object]
+        $script:NemesIISLineLimit = 200
+    }
     try {
         $onWindows = ($env:OS -eq 'Windows_NT')
         $live = ($onWindows -and -not $Offline)
@@ -1163,7 +1474,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         if (@($report.Coverage | Where-Object { $_.Status -eq 'examined' -or $_.Status -eq 'partial' }).Count -eq 0) {
             throw 'nothing could be examined. Run on the Windows host itself, or give the locations of collected evidence with -IisLogPath, -AspNetTempPath, -WindowsTempPath and -AppHostConfigPath.'
         }
-        Write-NemesIISReport -Report $report
+        Write-NemesIISReport -Report $report -Brief:$Brief
 
         if ($Patch) {
             Write-NemesIISLine -Text 'PATCH' -Color 'Cyan'
@@ -1178,9 +1489,11 @@ if ($MyInvocation.InvocationName -ne '.') {
                 $report.Patch = [pscustomobject]@{ Attempted = $false; Succeeded = $false; RebootRequired = $false; Detail = $refusal; Installed = @() }
             } else {
                 try {
-                    $report.Patch = Install-NemesIISUpdate -Kb @($report.HostState.Patch.RequiredKb) -MsuPath $MsuPath
+                    $report.Patch = Install-NemesIISUpdate -Kb @($report.HostState.Patch.RequiredKb) -MsuPath $MsuPath -RestartPending ([bool]$report.HostState.PendingReboot)
                 } catch {
-                    $report.Patch = [pscustomobject]@{ Attempted = $true; Succeeded = $false; RebootRequired = $false; Detail = ('The update was NOT installed: ' + $_.Exception.Message); Installed = @() }
+                    $failure = $_.Exception.Message
+                    if ($_.Exception.HResult -ne 0 -and $failure -notmatch '0x[0-9A-Fa-f]{8}') { $failure += (' (0x{0:X8})' -f $_.Exception.HResult) }
+                    $report.Patch = [pscustomobject]@{ Attempted = $true; Succeeded = $false; RebootRequired = $false; Detail = ('The update was NOT installed: {0} {1}' -f $failure, (Get-NemesIISUpdateErrorHint -Text $failure)).Trim(); Installed = @() }
                 }
                 Write-NemesIISLine -Text ('  ' + $report.Patch.Detail)
                 if ($report.Patch.Succeeded) {
@@ -1192,16 +1505,29 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
 
         if ($JsonPath) {
-            $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($JsonPath)
-            [System.IO.File]::WriteAllText($target, ($report | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
-            Write-NemesIISLine -Text ('Report written to ' + $JsonPath)
+            # A report that cannot be saved must not cost the verdict.
+            try {
+                $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($JsonPath)
+                $folder = [System.IO.Path]::GetDirectoryName($target)
+                if ($folder -and -not [System.IO.Directory]::Exists($folder)) { [void][System.IO.Directory]::CreateDirectory($folder) }
+                [System.IO.File]::WriteAllText($target, ($report | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+                Write-NemesIISLine -Text ('Report written to ' + $target)
+            } catch {
+                Write-NemesIISLine -Text ('The JSON report could not be written: ' + $_.Exception.Message) -Color 'Yellow'
+            }
         }
-        if ($PassThru) { $report }
-        $exitCode = @{ 'NO_EVIDENCE' = 0; 'TARGETED' = 1; 'SUSPECTED' = 2; 'LIKELY_COMPROMISED' = 3; 'COMPROMISED' = 4 }[$report.Verdict]
+        $patchState = ''
+        if ($null -ne $report.HostState) { $patchState = $report.HostState.Patch.State }
+        $finalCode = Get-NemesIISExitCode -Verdict $report.Verdict -Mode $ExitCodeMode -PatchState $patchState
+        Write-NemesIISLine -Text (Format-NemesIISSummary -Report $report)
     } catch {
         Write-NemesIISLine -Text ('The check could not complete: ' + $_.Exception.Message) -Color 'Red'
         Write-NemesIISLine -Text 'No verdict was reached. Do not read this as a clean result.' -Color 'Red'
-        $exitCode = 10
+        Write-NemesIISLine -Text 'RESULT: NO VERDICT | the check could not complete'
+        $finalCode = 10
+    } finally {
+        Write-NemesIISHeld -Budget $script:NemesIISOutputBudget
     }
-    exit $exitCode
+    if ($PassThru -and $null -ne $report) { $report }
+    exit $finalCode
 }

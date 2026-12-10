@@ -45,7 +45,7 @@ LOCAL_NETS=198.51.100.0/24 ruby hunt-fanout.rb conn.log ssl.log
 
 ## Host scripts
 
-[scripts/nemesiis/](scripts/nemesiis/) holds a PowerShell check for Windows hosts. It looks for evidence that CVE-2026-142748 was exploited, lists what to treat as exposed, and installs Microsoft's update only when no evidence of compromise is found. **Patching does not fix a compromised host.** The script has not yet been run on Windows; read its [README](scripts/nemesiis/README.md) before relying on it.
+[scripts/nemesiis/](scripts/nemesiis/) holds a PowerShell check for Windows hosts. It looks for evidence that CVE-2026-142748 was exploited, lists what to treat as exposed, and installs Microsoft's update only when no evidence of compromise is found. **Patching does not fix a compromised host.** It was field-tested across a managed fleet on Windows Server 2012 R2, 2019 and 2022 by Luc Sigouin of [Inhouse Support](https://inhouse-support.com/); read its [README](scripts/nemesiis/README.md) before relying on it.
 
 ## Offline replay
 
@@ -63,4 +63,4 @@ The standalone replay passed on Zeek 9.1.0-dev.656 and Suricata 9.0.0-dev; the D
 
 ## Research credit
 
-The Zeek scripts, local Suricata signatures, retrospective hunts, and replay tests were written for this repository. The indicator **values and confidence** are not original research: they come from [ThreatDefence's pinned inventory](https://github.com/ThreatDefence/agentic-attack-detections/tree/354e8a309803730b8f01fba1489aa0ea00d38ae6). Their published detections and hunts informed the mappings and thresholds. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The exception is [nemesiis.intel](nemesiis.intel) and the December NemesIIS changes, which come from first-hand incident response; the incident's fixtures use documentation addresses and invented build identifiers.
+The Zeek scripts, local Suricata signatures, retrospective hunts, and replay tests were written for this repository. The indicator **values and confidence** are not original research: they come from [ThreatDefence's pinned inventory](https://github.com/ThreatDefence/agentic-attack-detections/tree/354e8a309803730b8f01fba1489aa0ea00d38ae6). Their published detections and hunts informed the mappings and thresholds. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The exception is [nemesiis.intel](nemesiis.intel) and the December NemesIIS changes, which come from first-hand incident response; the incident's fixtures use documentation addresses and invented build identifiers. Luc Sigouin of [Inhouse Support](https://inhouse-support.com/) field-tested the [NemesIIS host check](scripts/nemesiis/) across a managed fleet and designed its NinjaOne integration; version 1.1.0 is built on his results.
