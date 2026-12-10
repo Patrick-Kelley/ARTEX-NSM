@@ -25,6 +25,8 @@ export {
 	const max_decode_passes: count = 4 &redef;
 	const max_requests_per_connection: count = 3 &redef;
 	const max_response_bytes: count = 4096 &redef;
+	## Default User-Agent of the public proof of concept (dinosn/CVE-2026-142748).
+	const poc_user_agent = "nemesiis-cve-2026-142748-poc" &redef;
 }
 
 type NemesIISFinding: record {
@@ -394,6 +396,11 @@ event http_request(c: connection, method: string, original_URI: string, unescape
 	     /\/o_[[:alnum:]_-]{6}\.txt(\?|$)/ in lower_uri )
 		nemesiis_add(state, NemesIIS_Output_File_GET, "temporary output file read");
 
+	# The cookieless rewrite moves part of the query into the path; the exploit sends a run of
+	# backslash traversals straight after the query delimiter for it to carry.
+	if ( /\?(\\|%5c)*((\.|%2e)(\.|%2e)(\\|%5c)){3,}/ in lower_uri )
+		nemesiis_add(state, NemesIIS_Suspicious_Path, "backslash traversal chain after the query delimiter");
+
 	if ( |original_URI| >= 250 && |original_URI| <= 298 &&
 	     /^\/[[:alnum:]_.~%-]{250,298}$/ in original_URI )
 		nemesiis_add(state, NemesIIS_Padding_URI, "padding-only URI");
@@ -415,6 +422,8 @@ event http_header(c: connection, is_orig: bool, name: string, value: string)
 			marker = "response header X-VulTriggered";
 		else if ( name == "X-MARKER" && /^(hackedhacked|pwned)$/ in to_lower(strip(value)) )
 			marker = cat("response header X-Marker: ", to_lower(strip(value)));
+		else if ( name == "X-NEMESIIS" )
+			marker = "response header X-NemesIIS (public proof of concept)";
 		if ( marker != "" && nemesiis_response_state(c) )
 			nemesiis_response_marker(c$http_state$pending[c$http_state$current_response], marker);
 		return;
@@ -428,6 +437,8 @@ event http_header(c: connection, is_orig: bool, name: string, value: string)
 	if ( name == "X-VULTRIGGERED" ||
 	     (name == "X-MARKER" && to_lower(value) == "hackedhacked") )
 		nemesiis_add(state, NemesIIS_Marker_Header, name);
+	else if ( name == "USER-AGENT" && to_lower(strip(value)) == poc_user_agent )
+		nemesiis_add(state, NemesIIS_Marker_Header, "User-Agent of the public proof of concept");
 	else if ( name == "CONTENT-TYPE" )
 		state$content_type = to_lower(strip(split_string1(value, /;/)[0]));
 	else if ( name == "X-CMD" && state$exploit_path )

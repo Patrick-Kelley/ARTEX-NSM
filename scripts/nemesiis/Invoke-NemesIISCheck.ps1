@@ -11,17 +11,25 @@ evidence of compromise it refuses to patch and tells you to isolate, preserve, r
 The script is read-only unless -Patch is given. It examines:
   - IIS logs in the W3C, IIS or NCSA format, for requests on a NemesIIS exploit path and the status returned
   - Temporary ASP.NET Files, for pages compiled through the exploit and what the injected code did
-  - the Windows Temp directory, for the marker file left by the blind command payload
-  - process-creation events, for programs started by the IIS worker process (live hosts only)
+  - the Windows Temp directory, for the marker files left by command payloads
+  - process-creation events, for programs and VB compilers started by the IIS worker process, and
+    file-access event 4663 for the IIS worker reading the WinSxS webadmin page (live hosts only)
+  - web roots, Temp, Startup and scheduled-task folders for tooling reported in NemesIIS intrusions
+  - configuration that opts out of part of Microsoft's fix
   - the installed .NET Framework builds against Microsoft's fixed builds (live hosts only)
 
 Verdicts and exit codes:
   0  NO_EVIDENCE         nothing found in what could be examined. This is not proof of a clean host.
   1  TARGETED            exploit requests were logged and none is known to have run
   2  SUSPECTED           weaker signs of compromise; investigate before trusting the host
-  3  LIKELY_COMPROMISED  the server answered 200 to an exploit request, with no artifact on the host to
-                         confirm it. Treat as compromised until each 200 is explained.
-  4  COMPROMISED         artifacts on the host show that injected code ran. Patching will not fix this host.
+  3  LIKELY_COMPROMISED  the server answered 200 to an exploit request, or started the VB compiler while
+                         serving one, with no artifact on the host to confirm that code ran. Treat as
+                         compromised until each is explained.
+  4  COMPROMISED         artifacts on the host show that injected code ran or that an attacker left tooling.
+                         Patching will not fix this host.
+
+A status code alone does not settle whether a request ran: across many intrusions, requests answered 404,
+400 or 500 have compiled and requests answered 200 have not. The compiler and file-access evidence matter more.
   10 the script could not complete
 
 A host that an attacker controls can alter its own logs and files, so a clean result from a host you
@@ -65,7 +73,8 @@ Attention: for a tool that treats any non-zero exit as a failure, so that no vul
 Exit 0 only when the verdict is NO_EVIDENCE and the host is at or above Microsoft's fixed build. TARGETED,
 SUSPECTED, LIKELY_COMPROMISED and COMPROMISED keep their codes, 1 to 4, whatever the patch state. A
 NO_EVIDENCE host exits 5 when it is below the fixed build, including on the run that installs the update,
-until it restarts and is checked again, and 6 when its patch state could not be confirmed.
+until it restarts and is checked again, and 6 when its patch state could not be confirmed or configuration
+opts out of part of the fix.
 In both modes, 10 means no verdict was reached.
 
 .PARAMETER PassThru
@@ -130,7 +139,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$script:NemesIISVersion = '1.1.0'
+$script:NemesIISVersion = '1.2.0'
 $script:NemesIISCve = 'CVE-2026-142748'
 $script:NemesIISAdvisory = 'https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748'
 # Microsoft's Security Updates table for this CVE, revision 2 of 2026-12-09, read on 2026-12-10.
@@ -162,6 +171,8 @@ $script:NemesIISFixTable = @(
     @{ Platform = 'Windows Server 2022'; V4 = @('4.8'); Kb = '5137287'; V2Fixed = '2.0.50727.9192'; V4Fixed = '4.8.4813.0' },
     @{ Platform = 'Windows Server 2025'; V4 = @('4.8.1'); Kb = '5137282'; V2Fixed = '2.0.50727.9192'; V4Fixed = '4.8.9366.0' }
 )
+# The default User-Agent of the public proof of concept (dinosn/CVE-2026-142748, MIT).
+$script:NemesIISPocAgent = 'nemesiis-cve-2026-142748-poc'
 # Sources seen in one incident on 2026-12-09. Context for triage, not proof and not a blocklist.
 $script:NemesIISKnownSource = @{
     '91.224.92.155'  = 'confirmed'
@@ -172,6 +183,7 @@ $script:NemesIISKnownSource = @{
 }
 $script:NemesIISCompilerChild = @('csc.exe', 'vbc.exe', 'cvtres.exe', 'conhost.exe', 'werfault.exe', 'w3wp.exe')
 $script:NemesIISShellChild = @(
+    'netstat.exe', 'route.exe', 'arp.exe', 'find.exe', 'aspnet_regiis.exe', 'python.exe', 'pythonw.exe',
     'cmd.exe', 'powershell.exe', 'pwsh.exe', 'wscript.exe', 'cscript.exe', 'mshta.exe', 'rundll32.exe',
     'regsvr32.exe', 'whoami.exe', 'net.exe', 'net1.exe', 'nltest.exe', 'ipconfig.exe', 'systeminfo.exe',
     'tasklist.exe', 'reg.exe', 'appcmd.exe', 'certutil.exe', 'curl.exe', 'bitsadmin.exe', 'hostname.exe',
@@ -439,6 +451,7 @@ function Find-NemesIISCompiledEvidence {
             if (Test-NemesIISToken -Haystack $content -Token 'nemesiis-r') { $found.Add('NEMESIIS-R marker') }
             if (Test-NemesIISToken -Haystack $content -Token 'x-vultriggered') { $found.Add('X-VulTriggered marker') }
             if (Test-NemesIISToken -Haystack $content -Token 'hackedhacked') { $found.Add('hackedhacked marker') }
+            if (Test-NemesIISToken -Haystack $content -Token 'x-nemesiis') { $found.Add('X-NemesIIS marker') }
             if ($isText -and ($content -match '/:.{1,12}?,1\)' -or $content -match '/\x00:\x00.{2,24}?,\x001\x00\)\x00')) { $found.Add('injection prefix') }
             if ($found.Count -eq 0) { continue }
 
@@ -472,11 +485,13 @@ function Find-NemesIISCompiledEvidence {
 }
 
 function Find-NemesIISMarkerFile {
-    # The blind command payload in the incident left a small o_<six characters>.txt in the Windows Temp directory.
+    # Command payloads redirect their output to a small o_<six characters>.txt, or to KB<digits>.tmp, in Windows Temp.
     param([string]$Directory, [datetime]$SinceUtc)
     $found = New-Object System.Collections.Generic.List[object]
     foreach ($file in @(Get-ChildItem -LiteralPath $Directory -File -Force -ErrorAction SilentlyContinue)) {
-        if ($file.Name -notmatch '^o_[A-Za-z0-9_-]{6}\.txt$') { continue }
+        $output = $file.Name -match '^o_[A-Za-z0-9_-]{6}\.txt$'
+        $redirect = $file.Name -match '^KB\d{4,}\.tmp$' -and $file.Length -le 65536
+        if (-not $output -and -not $redirect) { continue }
         if ($file.LastWriteTimeUtc -lt $SinceUtc -and $file.CreationTimeUtc -lt $SinceUtc) { continue }
         $found.Add([pscustomobject]@{
                 Path        = $file.FullName
@@ -484,6 +499,183 @@ function Find-NemesIISMarkerFile {
                 ModifiedUtc = $file.LastWriteTimeUtc.ToString('yyyy-MM-dd HH:mm:ss')
                 Bytes       = $file.Length
             })
+    }
+    return $found.ToArray()
+}
+
+function Get-NemesIISCommandFinding {
+    # What a command started by the IIS worker shows about the attacker, or an empty string.
+    param([string]$Image, [string]$CommandLine)
+    $text = ([string]$Image + ' ' + [string]$CommandLine).ToLowerInvariant()
+    if ($text -match 'nemesiis-r|__nem_') { return 'exploit marker in the command line' }
+    if ($text -match 'set\s+/a\s+"?\d{4,8}\s*[-+]\s*\d{1,8}') { return 'arithmetic canary (set /a) used to prove code execution' }
+    if ($text -match '\\temp\\o_[a-z0-9_-]{6}\.txt|\\temp\\kb\d{4,}\.tmp') { return 'output redirected to a payload marker file' }
+    if ($text -match '(^|[\\\s"])(findstr|find)(\.exe)?\b' -and $text -match 'machinekey|validationkey|decryptionkey') { return 'search for ASP.NET machine keys' }
+    if ($text -match '(^|[\\\s"])reg(\.exe)?\b' -and $text -match '\bquery\b' -and $text -match 'asp\.net') { return 'query of the ASP.NET registry key that holds auto-generated machine keys' }
+    if ($text -match 'aspnet_regiis' -and $text -match '-pdf?\b' -and $text -match 'machinekey') { return 'decryption of the machineKey section' }
+    if ($text -match 'appcmd' -and $text -match 'machinekey') { return 'read of the machineKey configuration' }
+    return ''
+}
+
+function ConvertFrom-NemesIISUtcText {
+    param([string]$Text)
+    $styles = [System.Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal'
+    return [datetime]::ParseExact($Text, 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture, $styles)
+}
+
+function Measure-NemesIISCompileMatch {
+    # Logged exploit requests during which the IIS worker started the VB compiler. The log time is the end
+    # of the request, so the window runs back over the time taken, with a few seconds either side.
+    param([object[]]$Request, [datetime[]]$Compile, [int]$SlackSeconds = 5)
+    $matched = New-Object System.Collections.Generic.List[object]
+    if (@($Compile).Count -eq 0) { return $matched.ToArray() }
+    foreach ($item in @($Request)) {
+        if (-not $item.TimeUtc) { continue }
+        $end = ConvertFrom-NemesIISUtcText -Text $item.TimeUtc
+        $taken = 0
+        [void][int]::TryParse([string]$item.TimeTakenMs, [ref]$taken)
+        $start = $end.AddMilliseconds(-$taken).AddSeconds(-$SlackSeconds)
+        $stop = $end.AddSeconds($SlackSeconds)
+        foreach ($time in @($Compile)) {
+            if ($time -ge $start -and $time -le $stop) { $matched.Add($item); break }
+        }
+    }
+    return $matched.ToArray()
+}
+
+function Measure-NemesIISCarrierCompile {
+    # Reads of the WinSxS page followed within ten seconds by a VB compile.
+    param([datetime[]]$Read, [datetime[]]$Compile, [int]$WindowSeconds = 10)
+    $matched = New-Object System.Collections.Generic.List[datetime]
+    foreach ($time in @($Read)) {
+        foreach ($compileTime in @($Compile)) {
+            if ($compileTime -ge $time.AddSeconds(-1) -and $compileTime -le $time.AddSeconds($WindowSeconds)) { $matched.Add($time); break }
+        }
+    }
+    return $matched.ToArray()
+}
+
+function Get-NemesIISWorkerPathTerm {
+    # XPath terms naming the IIS worker. Event queries compare text exactly, and the same path is recorded
+    # as C:\Windows\System32 or c:\windows\system32.
+    param([string]$Field, [string[]]$Folder)
+    $drive = Split-Path -Path $env:windir -Qualifier
+    $roots = New-Object System.Collections.Generic.List[string]
+    foreach ($root in @($env:windir, ($drive + '\Windows'), ($drive + '\WINDOWS'), ($drive.ToLowerInvariant() + '\windows'))) {
+        if (-not $roots.Contains($root)) { $roots.Add($root) }
+    }
+    $terms = New-Object System.Collections.Generic.List[string]
+    foreach ($root in $roots) {
+        foreach ($name in $Folder) { $terms.Add(("Data[@Name='{0}']='{1}\{2}\inetsrv\w3wp.exe'" -f $Field, $root, $name)) }
+    }
+    return ($terms.ToArray() -join ' or ')
+}
+
+function Test-NemesIISCarrierPath {
+    param([string]$Path)
+    $value = [string]$Path
+    return ($value -match '(?i)\\winsxs\\' -and $value -match '(?i)aspnet_webadmin' -and $value -match '(?i)default\.aspx$')
+}
+
+function Find-NemesIISCarrierRead {
+    # Event 4663: the IIS worker reading the WinSxS webadmin page. Recorded only where file auditing is on and
+    # a SACL is set on that page; IIS does not read it in normal use.
+    param([datetime]$SinceUtc)
+    $iso = $SinceUtc.ToString('yyyy-MM-ddTHH:mm:ss.000Z')
+    $reads = New-Object System.Collections.Generic.List[datetime]
+    $failed = ''
+    foreach ($folder in @(@('System32', 'system32'), @('SysWOW64', 'syswow64'))) {
+        $query = "*[System[(EventID=4663) and TimeCreated[@SystemTime>='{0}']]] and *[EventData[{1}]]" -f $iso, (Get-NemesIISWorkerPathTerm -Field 'ProcessName' -Folder $folder)
+        try {
+            foreach ($entry in @(Get-WinEvent -LogName 'Security' -FilterXPath $query -MaxEvents 5000 -ErrorAction Stop)) {
+                $data = @{}
+                foreach ($node in ([xml]$entry.ToXml()).Event.EventData.Data) { $data[[string]$node.Name] = [string]$node.InnerText }
+                if (Test-NemesIISCarrierPath -Path $data['ObjectName']) { $reads.Add($entry.TimeCreated.ToUniversalTime()) }
+            }
+        } catch {
+            if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $failed = $_.Exception.Message }
+        }
+    }
+    $coverage = [pscustomobject]@{ Source = 'File access events (Security 4663)'; Status = 'examined'; Detail = ('reads of the WinSxS webadmin page by the IIS worker: {0}. Recorded only where file auditing and a SACL on that page are set up; absence means little otherwise.' -f $reads.Count) }
+    if ($failed) { $coverage = [pscustomobject]@{ Source = 'File access events (Security 4663)'; Status = 'error'; Detail = $failed } }
+    return [pscustomobject]@{ Reads = $reads.ToArray(); Coverage = $coverage }
+}
+
+function Find-NemesIISPersistence {
+    # Files, folders and tasks that tooling left on servers in reported NemesIIS intrusions (Huntress,
+    # 2026-12-10). Each is attacker tooling wherever it is found, so no time window applies.
+    param([string[]]$WebRoot, [string]$WindowsTemp, [string]$ProgramData, [string[]]$StartupDir, [string[]]$TempDir,
+        [string]$TaskDir, [string[]]$DefenderExclusion, [datetime]$SinceUtc, [int]$MaxDirectories = 20000)
+    $found = New-Object System.Collections.Generic.List[object]
+    $recent = New-Object System.Collections.Generic.List[object]
+    $add = { param($kind, $path) $found.Add([pscustomobject]@{ Kind = $kind; Path = (ConvertTo-NemesIISSafeText -Text $path -Max 300) }) }
+
+    $queue = New-Object System.Collections.Generic.Queue[string]
+    foreach ($root in @($WebRoot | Where-Object { $_ } | Select-Object -Unique)) { if (Test-Path -LiteralPath $root -PathType Container) { $queue.Enqueue($root) } }
+    $visited = 0
+    while ($queue.Count -gt 0 -and $visited -lt $MaxDirectories) {
+        $directory = $queue.Dequeue()
+        $visited++
+        foreach ($item in @(Get-ChildItem -LiteralPath $directory -Force -ErrorAction SilentlyContinue)) {
+            if ($item.PSIsContainer) { $queue.Enqueue($item.FullName); continue }
+            if ($item.Name -match '^_vti_[0-9A-Fa-f]{6}\.aspx$') { & $add 'web shell named like those dropped in NemesIIS intrusions' $item.FullName }
+            elseif ($item.Extension -match '^\.(aspx|ashx|asmx|asp)$' -and $item.CreationTimeUtc -ge $SinceUtc -and $recent.Count -lt 50) {
+                $recent.Add([pscustomobject]@{ Path = (ConvertTo-NemesIISSafeText -Text $item.FullName -Max 300); CreatedUtc = $item.CreationTimeUtc.ToString('yyyy-MM-dd HH:mm:ss') })
+            }
+        }
+    }
+
+    if ($ProgramData -and (Test-Path -LiteralPath (Join-Path -Path $ProgramData -ChildPath 'netsvc'))) { & $add 'cryptominer folder' (Join-Path -Path $ProgramData -ChildPath 'netsvc') }
+    if ($WindowsTemp) {
+        foreach ($name in @('gp.exe', 'svchost.exe', 'nm-helper.exe', 'netsvc.exe', 'netsrv.exe')) {
+            $path = Join-Path -Path $WindowsTemp -ChildPath $name
+            if (Test-Path -LiteralPath $path -PathType Leaf) { & $add 'attacker tool in Windows Temp' $path }
+        }
+    }
+    foreach ($directory in @(@($WindowsTemp) + @($TempDir) | Where-Object { $_ } | Select-Object -Unique)) {
+        $staging = Join-Path -Path $directory -ChildPath 'EdgeComponentStaging'
+        if (Test-Path -LiteralPath $staging) { & $add 'staging folder of a Python backdoor' $staging }
+        foreach ($file in @(Get-ChildItem -LiteralPath $directory -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[0-9A-Fa-f]{8}_svc\.cmd$' })) { & $add 'persistence script' $file.FullName }
+    }
+    foreach ($directory in @($StartupDir | Where-Object { $_ } | Select-Object -Unique)) {
+        foreach ($file in @(Get-ChildItem -LiteralPath $directory -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'MicrosoftEdgeUpdate.cmd' -or $_.Name -match '^[0-9A-Fa-f]{8}_svc\.cmd$' })) { & $add 'persistence script in a Startup folder' $file.FullName }
+    }
+    if ($TaskDir -and (Test-Path -LiteralPath $TaskDir -PathType Container)) {
+        # Genuine Edge update tasks carry a GUID or Core/UA suffix, not four hex digits.
+        foreach ($file in @(Get-ChildItem -LiteralPath $TaskDir -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^MicrosoftEdgeUpdateTask[0-9A-Fa-f]{4}$' })) { & $add 'scheduled task named like the backdoor''s' $file.FullName }
+    }
+    foreach ($path in @($DefenderExclusion)) {
+        if ([string]$path -match '(?i)\\programdata\\netsvc') { & $add 'Microsoft Defender exclusion for the cryptominer folder' $path }
+    }
+    return [pscustomobject]@{ Artifacts = $found.ToArray(); RecentPages = $recent.ToArray(); DirectoriesExamined = $visited }
+}
+
+function Find-NemesIISLegacyPathSwitch {
+    # Settings that opt out of the stricter physical-path check in Microsoft's fix. Named in an independent
+    # analysis of the patched System.Web.dll; whether the opt-out alone reopens the exploit is not established.
+    param([string[]]$ConfigFile, [hashtable]$RegistryValue)
+    $found = New-Object System.Collections.Generic.List[object]
+    $switch = 'Switch.System.Web.UseLegacySuspiciousPhysicalPathCheck'
+    foreach ($file in @($ConfigFile | Where-Object { $_ } | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+        try {
+            $document = New-Object System.Xml.XmlDocument
+            $document.Load($file)
+        } catch {
+            continue
+        }
+        foreach ($node in $document.SelectNodes('//appSettings/add')) {
+            $key = $node.GetAttribute('key')
+            if (($key -eq 'aspnet:UseLegacySuspiciousPhysicalPathCheck' -or $key -eq ('AppContext.SetSwitch:' + $switch)) -and $node.GetAttribute('value') -match '^(?i)true$') {
+                $found.Add([pscustomobject]@{ Where = $file; Setting = $key })
+            }
+        }
+        foreach ($node in $document.SelectNodes('//runtime/AppContextSwitchOverrides')) {
+            if ($node.GetAttribute('value') -match ('(?i)(^|;)\s*' + [regex]::Escape($switch) + '\s*=\s*true')) { $found.Add([pscustomobject]@{ Where = $file; Setting = 'AppContextSwitchOverrides ' + $switch }) }
+        }
+    }
+    foreach ($key in @($RegistryValue.Keys)) {
+        if ([string]$RegistryValue[$key] -match '^(?i)true$') { $found.Add([pscustomobject]@{ Where = $key; Setting = $switch }) }
     }
     return $found.ToArray()
 }
@@ -694,12 +886,15 @@ function Get-NemesIISPatchState {
 }
 
 function Get-NemesIISVerdict {
-    param([int]$Executed, [int]$Compiled, [int]$MarkerFiles, [int]$ShellChildren, [int]$UnknownOutcome, [int]$Attempts)
-    # A logged 200 is not proof on its own: a site can answer 200 to any path. Host artifacts settle it.
-    if ($Compiled -gt 0) { return 'COMPROMISED' }
-    if ($Executed -gt 0 -and ($MarkerFiles -gt 0 -or $ShellChildren -gt 0)) { return 'COMPROMISED' }
-    if ($Executed -gt 0) { return 'LIKELY_COMPROMISED' }
-    if ($MarkerFiles -gt 0 -or $ShellChildren -gt 0 -or $UnknownOutcome -gt 0) { return 'SUSPECTED' }
+    param([int]$Executed, [int]$Compiled, [int]$MarkerFiles, [int]$ShellChildren, [int]$UnknownOutcome, [int]$Attempts,
+        [int]$CompiledRequests = 0, [int]$CarrierReads = 0, [int]$Persistence = 0, [int]$CommandFindings = 0)
+    # Neither a logged 200 nor a compile proves that code ran: a site can answer 200 to any path, and a
+    # compile can fail. Host artifacts and attacker commands settle it.
+    if ($Compiled -gt 0 -or $Persistence -gt 0 -or $CommandFindings -gt 0) { return 'COMPROMISED' }
+    $ran = $Executed + $CompiledRequests
+    if ($ran -gt 0 -and ($MarkerFiles -gt 0 -or $ShellChildren -gt 0)) { return 'COMPROMISED' }
+    if ($ran -gt 0) { return 'LIKELY_COMPROMISED' }
+    if ($MarkerFiles -gt 0 -or $ShellChildren -gt 0 -or $UnknownOutcome -gt 0 -or $CarrierReads -gt 0) { return 'SUSPECTED' }
     if ($Attempts -gt 0) { return 'TARGETED' }
     return 'NO_EVIDENCE'
 }
@@ -730,6 +925,7 @@ function Get-NemesIISPatchAdvice {
     }
     if ($state -eq 'Patched') {
         if ($HostState.PendingReboot) { return 'restart' }
+        if (@($HostState.PSObject.Properties.Name) -contains 'LegacyPathSwitches' -and @($HostState.LegacyPathSwitches).Count -gt 0) { return 'weakened' }
         return 'patched'
     }
     return 'unknown'
@@ -757,12 +953,16 @@ function Format-NemesIISSummary {
     if ($statuses) { $parts.Add(('exploit requests: {0} ({1})' -f $Report.LogRequestTotal, $statuses)) } else { $parts.Add('exploit requests: 0') }
     $parts.Add(('compiled pages: {0}' -f @($Report.CompiledArtifacts).Count))
     $parts.Add(('marker files: {0}' -f @($Report.MarkerFiles).Count))
+    if (@($Report.CompiledRequests).Count + [int]$Report.CarrierCompiles -gt 0) { $parts.Add(('compiled exploit requests: {0}' -f (@($Report.CompiledRequests).Count + [int]$Report.CarrierCompiles))) }
+    if (@($Report.CommandFindings).Count -gt 0) { $parts.Add(('attacker commands: {0}' -f @($Report.CommandFindings).Count)) }
+    if (@($Report.Persistence).Count -gt 0) { $parts.Add(('persistence: {0}' -f @($Report.Persistence).Count)) }
     if ($Report.Mode -eq 'live') { $parts.Add(('shells from IIS: {0}' -f @($Report.StartedPrograms | Where-Object { $_.Shell }).Count)) }
     $advice = Get-NemesIISPatchAdvice -HostState $Report.HostState
     if ($advice -eq 'install') { $parts.Add(('patch: VULNERABLE, needs KB{0}' -f ($Report.HostState.Patch.RequiredKb -join ', KB'))) }
     elseif ($advice -eq 'restart-check') { $parts.Add('patch: below fixed build, restart pending') }
     elseif ($advice -eq 'restart') { $parts.Add('patch: fix installed, restart pending') }
     elseif ($advice -eq 'patched') { $parts.Add('patch: fix installed') }
+    elseif ($advice -eq 'weakened') { $parts.Add('patch: fix installed, opt-out set') }
     elseif ($null -eq $Report.HostState) { $parts.Add('patch: not read') }
     else { $parts.Add(('patch: {0}' -f $Report.HostState.Patch.State)) }
     if ($null -ne $Report.Patch) {
@@ -846,15 +1046,11 @@ function Get-NemesIISHostState {
 }
 
 function Find-NemesIISProcessEvidence {
-    # Programs started by the IIS worker process. Compilers are expected; shells and reconnaissance tools are not.
+    # Programs started by the IIS worker process. Compilers are expected and are returned separately, because
+    # the exploit page is compiled by vbc.exe; shells and reconnaissance tools are not expected at all.
     param([datetime]$SinceUtc)
     $iso = $SinceUtc.ToString('yyyy-MM-ddTHH:mm:ss.000Z')
-    # Event queries compare text exactly, and the same path is recorded as C:\Windows\System32 or c:\windows\system32.
-    $drive = Split-Path -Path $env:windir -Qualifier
-    $roots = New-Object System.Collections.Generic.List[string]
-    foreach ($root in @($env:windir, ($drive + '\Windows'), ($drive + '\WINDOWS'), ($drive.ToLowerInvariant() + '\windows'))) {
-        if (-not $roots.Contains($root)) { $roots.Add($root) }
-    }
+    $compiles = New-Object System.Collections.Generic.List[datetime]
     $sources = @(
         @{ Log = 'Security'; Id = 4688; Parent = 'ParentProcessName'; Image = 'NewProcessName'; User = 'SubjectUserName' },
         @{ Log = 'Microsoft-Windows-Sysmon/Operational'; Id = 1; Parent = 'ParentImage'; Image = 'Image'; User = 'User' }
@@ -879,11 +1075,7 @@ function Find-NemesIISProcessEvidence {
         $count = 0
         $failed = New-Object System.Collections.Generic.List[string]
         foreach ($folder in @(@('System32', 'system32'), @('SysWOW64', 'syswow64'))) {
-            $terms = New-Object System.Collections.Generic.List[string]
-            foreach ($root in $roots) {
-                foreach ($name in $folder) { $terms.Add(("Data[@Name='{0}']='{1}\{2}\inetsrv\w3wp.exe'" -f $source.Parent, $root, $name)) }
-            }
-            $query = "*[System[(EventID={0}) and TimeCreated[@SystemTime>='{1}']]] and *[EventData[{2}]]" -f $source.Id, $iso, ($terms.ToArray() -join ' or ')
+            $query = "*[System[(EventID={0}) and TimeCreated[@SystemTime>='{1}']]] and *[EventData[{2}]]" -f $source.Id, $iso, (Get-NemesIISWorkerPathTerm -Field $source.Parent -Folder $folder)
             $entries = @()
             try {
                 $entries = @(Get-WinEvent -LogName $source.Log -FilterXPath $query -MaxEvents 2000 -ErrorAction Stop)
@@ -895,25 +1087,28 @@ function Find-NemesIISProcessEvidence {
                 foreach ($node in ([xml]$entry.ToXml()).Event.EventData.Data) { $data[[string]$node.Name] = [string]$node.InnerText }
                 $image = [string]$data[$source.Image]
                 $leaf = [System.IO.Path]::GetFileName($image).ToLowerInvariant()
+                if ($leaf -eq 'vbc.exe') { $compiles.Add($entry.TimeCreated.ToUniversalTime()) }
                 if ($script:NemesIISCompilerChild -contains $leaf) { continue }
                 $count++
+                $command = [string]$data['CommandLine']
                 $events.Add([pscustomobject]@{
                         TimeUtc     = $entry.TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
                         Log         = $source.Log
                         Image       = ConvertTo-NemesIISSafeText -Text $image -Max 200
-                        CommandLine = ConvertTo-NemesIISSafeText -Text ([string]$data['CommandLine']) -Max 400
+                        CommandLine = ConvertTo-NemesIISSafeText -Text $command -Max 400
                         User        = ConvertTo-NemesIISSafeText -Text ([string]$data[$source.User]) -Max 100
                         Shell       = ($script:NemesIISShellChild -contains $leaf)
+                        Finding     = Get-NemesIISCommandFinding -Image $image -CommandLine $command
                     })
             }
         }
         if ($failed.Count -gt 0) {
             $coverage.Add([pscustomobject]@{ Source = $label; Status = 'error'; Detail = ('The query for programs started by the IIS worker process failed: {0}' -f $failed[0]) })
         } else {
-            $coverage.Add([pscustomobject]@{ Source = $label; Status = 'examined'; Detail = ('programs started by the IIS worker process, compilers excluded: {0}. Matched on the worker''s path as text; the Security log names the parent on Windows Server 2016 and later only.' -f $count) })
+            $coverage.Add([pscustomobject]@{ Source = $label; Status = 'examined'; Detail = ('programs started by the IIS worker process, compilers excluded: {0}; VB compiler starts: {1}. Matched on the worker''s path as text; the Security log names the parent on Windows Server 2016 and later only, and carries command lines only where that policy is on.' -f $count, $compiles.Count) })
         }
     }
-    return [pscustomobject]@{ Events = $events.ToArray(); Coverage = $coverage.ToArray() }
+    return [pscustomobject]@{ Events = $events.ToArray(); Compiles = @($compiles.ToArray() | Sort-Object -Unique); Coverage = $coverage.ToArray() }
 }
 
 function Get-NemesIISUpdateErrorHint {
@@ -1158,19 +1353,70 @@ function Invoke-NemesIISAssessment {
         & $note 'Windows Temp directory' 'unavailable' 'No directory was given or found.'
     }
 
-    # Programs started by the worker process
+    # Programs and compilers started by the worker process, and reads of the WinSxS page
     $processes = @()
+    $compileTimes = @()
+    $carrierReads = @()
     if ($Live) {
         try {
             $started = Find-NemesIISProcessEvidence -SinceUtc $SinceUtc
             $processes = @($started.Events)
+            $compileTimes = @($started.Compiles)
             foreach ($entry in $started.Coverage) { $coverage.Add($entry) }
         } catch {
             & $note 'Process creation events' 'error' $_.Exception.Message
         }
+        try {
+            $carrier = Find-NemesIISCarrierRead -SinceUtc $SinceUtc
+            $carrierReads = @($carrier.Reads)
+            $coverage.Add($carrier.Coverage)
+        } catch {
+            & $note 'File access events (Security 4663)' 'error' $_.Exception.Message
+        }
     } else {
         & $note 'Process creation events' 'unavailable' 'Event logs are read from a running host only.'
     }
+    $compiledRequests = @(Measure-NemesIISCompileMatch -Request $logs.Hits -Compile $compileTimes)
+    $carrierCompiles = @(Measure-NemesIISCarrierCompile -Read $carrierReads -Compile $compileTimes)
+    $commandFindings = @($processes | Where-Object { $_.Finding })
+
+    # Attacker tooling left behind, and opt-outs from the fix
+    $webRoots = @()
+    if ($null -ne $configuration) { $webRoots = @($configuration.Sites | ForEach-Object { $_.PhysicalPaths }) }
+    $persistArgs = @{ WebRoot = $webRoots; WindowsTemp = $WindowsTempPath; SinceUtc = $SinceUtc }
+    $optOutFiles = @($webRoots | ForEach-Object { Join-Path -Path $_ -ChildPath 'web.config' })
+    $optOutRegistry = @{}
+    if ($Live) {
+        $persistArgs.WebRoot = @($webRoots) + @((Join-Path -Path $env:SystemDrive -ChildPath 'inetpub\wwwroot'))
+        $persistArgs.ProgramData = $env:ProgramData
+        $profiles = @((Join-Path -Path $env:windir -ChildPath 'System32\config\systemprofile')) +
+            @(Get-ChildItem -LiteralPath (Join-Path -Path $env:windir -ChildPath 'ServiceProfiles') -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) +
+            @(Get-ChildItem -LiteralPath (Join-Path -Path $env:SystemDrive -ChildPath 'Users') -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+        $persistArgs.StartupDir = @((Join-Path -Path $env:ProgramData -ChildPath 'Microsoft\Windows\Start Menu\Programs\StartUp')) + @($profiles | ForEach-Object { Join-Path -Path $_ -ChildPath 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup' })
+        $persistArgs.TempDir = @($profiles | ForEach-Object { Join-Path -Path $_ -ChildPath 'AppData\Local\Temp' }) +
+            @(Get-ChildItem -LiteralPath (Join-Path -Path $env:SystemDrive -ChildPath 'inetpub\temp\appPools') -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+        $persistArgs.TaskDir = Join-Path -Path $env:windir -ChildPath 'System32\Tasks'
+        try {
+            $exclusions = Get-Item -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths' -ErrorAction Stop
+            $persistArgs.DefenderExclusion = @($exclusions.GetValueNames())
+        } catch {
+            & $note 'Microsoft Defender exclusions' 'unavailable' 'The exclusion list could not be read; it is readable by SYSTEM.'
+        }
+        foreach ($bitness in @('Framework', 'Framework64')) {
+            foreach ($name in @('machine.config', 'web.config')) { $optOutFiles += Join-Path -Path $env:windir -ChildPath ('Microsoft.NET\{0}\v4.0.30319\Config\{1}' -f $bitness, $name) }
+        }
+        foreach ($key in @('HKLM:\SOFTWARE\Microsoft\.NETFramework\AppContext', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\.NETFramework\AppContext')) {
+            $value = Get-NemesIISRegistryValue -Path $key -Name 'Switch.System.Web.UseLegacySuspiciousPhysicalPathCheck'
+            if ($null -ne $value) { $optOutRegistry[$key] = [string]$value }
+        }
+    }
+    $persistence = Find-NemesIISPersistence @persistArgs
+    if ($Live -or $persistence.DirectoriesExamined -gt 0 -or ($WindowsTempPath -and (Test-Path -LiteralPath $WindowsTempPath -PathType Container))) {
+        & $note 'Persistence locations' 'examined' ('web root folders: {0}; Windows Temp{1}.' -f $persistence.DirectoriesExamined, $(if ($Live) { ', Temp and Startup folders of every profile, scheduled tasks and the cryptominer folder' } else { ' only' }))
+    } else {
+        & $note 'Persistence locations' 'unavailable' 'No web root or Temp folder was given or found.'
+    }
+    $legacySwitches = @(Find-NemesIISLegacyPathSwitch -ConfigFile $optOutFiles -RegistryValue $optOutRegistry)
 
     # What the web server could reach
     $secrets = @()
@@ -1192,6 +1438,7 @@ function Invoke-NemesIISAssessment {
     if ($Live) {
         try {
             $hostState = Get-NemesIISHostState
+            $hostState | Add-Member -NotePropertyName 'LegacyPathSwitches' -NotePropertyValue $legacySwitches
         } catch {
             & $note '.NET Framework patch state' 'error' $_.Exception.Message
         }
@@ -1202,7 +1449,9 @@ function Invoke-NemesIISAssessment {
 
     $shells = @($processes | Where-Object { $_.Shell })
     $verdict = Get-NemesIISVerdict -Executed ([int]$logs.ByStatus['200']) -Compiled $compiled.Artifacts.Count -MarkerFiles $markers.Count `
-        -ShellChildren $shells.Count -UnknownOutcome ([int]$logs.ByStatus['unknown']) -Attempts $logs.Total
+        -ShellChildren $shells.Count -UnknownOutcome ([int]$logs.ByStatus['unknown']) -Attempts $logs.Total `
+        -CompiledRequests ($compiledRequests.Count + $carrierCompiles.Count) -CarrierReads $carrierReads.Count `
+        -Persistence @($persistence.Artifacts).Count -CommandFindings $commandFindings.Count
     $incomplete = @($coverage | Where-Object { $_.Status -ne 'examined' }).Count -gt 0
 
     return [pscustomobject]@{
@@ -1225,6 +1474,14 @@ function Invoke-NemesIISAssessment {
         CompiledArtifacts         = $compiled.Artifacts
         MarkerFiles               = $markers
         StartedPrograms           = $processes
+        CompilerStarts            = $compileTimes.Count
+        CompiledRequests          = $compiledRequests
+        CarrierReads              = $carrierReads.Count
+        CarrierCompiles           = $carrierCompiles.Count
+        CommandFindings           = $commandFindings
+        Persistence               = @($persistence.Artifacts)
+        RecentPages               = @($persistence.RecentPages)
+        LegacyPathSwitches        = $legacySwitches
         Configuration             = $configuration
         SecretFiles               = $secrets
         Certificates              = $certificates
@@ -1278,8 +1535,12 @@ function Write-NemesIISReport {
         elseif ($advice -eq 'restart-check') { $next = 'A restart is pending. Restart, then check again; install the update if the build is still low.' }
         elseif ($advice -eq 'restart') { $next = 'The fix is installed but waits for a restart. Restart now; until then the old code runs.' }
         elseif ($advice -eq 'patched') { $next = 'This host has Microsoft''s fix installed, so these requests would now fail.' }
+        elseif ($advice -eq 'weakened') { $next = 'The fix is installed, but configuration opts out of part of it. See FIX OPT-OUT below.' }
+        $proof = 'A 404, 400 or 500 does not prove a request failed. Compiler evidence is stronger; see below.'
+        if ($Report.Mode -ne 'live') { $proof = 'A 404, 400 or 500 does not prove a request failed. Check the host''s compiler and process events.' }
         Write-NemesIISBanner -Color 'Yellow' -Line @(
             'VERDICT: TARGETED. Exploit requests were logged; none is known to have run.',
+            $proof,
             $next
         )
     } else {
@@ -1299,7 +1560,8 @@ function Write-NemesIISReport {
     } else {
         $counts = @($Report.LogRequestsByStatus.Keys | Sort-Object | ForEach-Object { '{0} x {1}' -f $Report.LogRequestsByStatus[$_], $_ }) -join ', '
         Write-NemesIISLine -Text ('  IIS logs: requests on an exploit path: {0}, by status: {1}' -f $Report.LogRequestTotal, $counts)
-        Write-NemesIISLine -Text '    In the incident 200 meant the injected page compiled and ran, 404 a wrong build and 500 a failed attempt.'
+        Write-NemesIISLine -Text '    In one incident a 200 meant the page ran, a 404 a wrong build and a 500 a failed attempt. Across many'
+        Write-NemesIISLine -Text '    intrusions a status did not settle it either way; a patched server answered 400 in a lab test.'
         if ($Report.LogRequestsByStatus.ContainsKey('unknown')) { Write-NemesIISLine -Text '    Some log lines carry no status, so whether those requests ran is unknown.' -Color 'Yellow' }
         Write-NemesIISList -Item $executed -Limit $limit -Rest 'answered 200' -Line {
             param($request)
@@ -1319,8 +1581,39 @@ function Write-NemesIISReport {
             Write-NemesIISLine -Text ('         {0}' -f $artifact.Path)
         }
     }
+    $compiledRequests = @($Report.CompiledRequests)
+    if ($compiledRequests.Count -gt 0) {
+        Write-NemesIISLine -Text ('  Compiler: the IIS worker started the VB compiler while serving {0} logged exploit requests.' -f $compiledRequests.Count) -Color 'Red'
+        Write-NemesIISLine -Text '    The exploit page is compiled as VB.NET; requests the server rejects start no compiler. A compile can still fail.'
+        Write-NemesIISList -Item $compiledRequests -Limit $limit -Rest 'compiled requests' -Line { param($request) Write-NemesIISLine -Text ('    COMPILED  {0}  from {1}  status {2}' -f $request.TimeUtc, $(if ($request.Forwarded) { $request.Forwarded + ' via ' + $request.Client } else { $request.Client }), $request.Status) -Color 'Red' }
+    }
+    if ([int]$Report.CarrierReads -gt 0) {
+        Write-NemesIISLine -Text ('  File access: the IIS worker read the WinSxS webadmin page {0} times; {1} followed by a VB compile.' -f $Report.CarrierReads, $Report.CarrierCompiles) -Color 'Red'
+        Write-NemesIISLine -Text '    IIS does not read that page in normal use. The legacy ASP.NET Web Administration Tool is the only innocent reason.'
+    }
+    if ($Report.Mode -eq 'live' -and [int]$Report.CompilerStarts -gt 0 -and $compiledRequests.Count -eq 0) {
+        Write-NemesIISLine -Text ('  Compiler: VB compiler starts by the IIS worker in the period: {0}, none during a logged exploit request.' -f $Report.CompilerStarts)
+        Write-NemesIISLine -Text '    Normal for VB.NET sites. A page compiles once, so a repeat of an exploit request starts no compiler.'
+    }
+    $findings = @($Report.CommandFindings)
+    if ($findings.Count -gt 0) {
+        Write-NemesIISLine -Text ('  Attacker commands: {0} commands started by the IIS worker show attacker activity.' -f $findings.Count) -Color 'Red'
+        Write-NemesIISList -Item $findings -Limit $limit -Rest 'commands' -Line { param($program) Write-NemesIISLine -Text ('    {0}  {1}: {2}' -f $program.TimeUtc, $program.Finding, $(if ($program.CommandLine) { $program.CommandLine } else { $program.Image })) -Color 'Red' }
+    }
+    $tools = @($Report.Persistence)
+    if ($tools.Count -gt 0) {
+        Write-NemesIISLine -Text ('  Persistence: {0} files, folders or tasks match tooling left in NemesIIS intrusions. These survive patching.' -f $tools.Count) -Color 'Red'
+        Write-NemesIISList -Item $tools -Limit $limit -Rest 'items' -Line { param($item) Write-NemesIISLine -Text ('    {0}: {1}' -f $item.Kind, $item.Path) -Color 'Red' }
+    } else {
+        Write-NemesIISLine -Text '  Persistence: none of the reported web shells, tools, scripts or tasks found.'
+    }
+    $pages = @($Report.RecentPages)
+    if ($pages.Count -gt 0) {
+        Write-NemesIISLine -Text ('  Review: page files created in web roots during the period: {0}. A deployment explains most; a web shell would look the same.' -f $pages.Count) -Color 'Yellow'
+        Write-NemesIISList -Item $pages -Limit $limit -Rest 'pages' -Line { param($page) Write-NemesIISLine -Text ('    {0}  {1}' -f $page.CreatedUtc, $page.Path) }
+    }
     if ($Report.MarkerFiles.Count -gt 0) {
-        Write-NemesIISLine -Text ('  Marker files: {0} named like the blind command payload''s output.' -f $Report.MarkerFiles.Count) -Color 'Yellow'
+        Write-NemesIISLine -Text ('  Marker files: {0} named like command payloads'' output.' -f $Report.MarkerFiles.Count) -Color 'Yellow'
         Write-NemesIISList -Item $Report.MarkerFiles -Limit $limit -Rest 'marker files' -Line { param($file) Write-NemesIISLine -Text ('    {0}  {1} bytes  {2}' -f $file.CreatedUtc, $file.Bytes, $file.Path) }
     } else {
         Write-NemesIISLine -Text '  Marker files: none.'
@@ -1373,10 +1666,20 @@ function Write-NemesIISReport {
             foreach ($name in $secrets) { Write-NemesIISLine -Text ('  Secrets to rotate: ' + $name) }
             foreach ($name in $certificates) { Write-NemesIISLine -Text ('  Certificate to reissue: ' + $name) }
         }
-        Write-NemesIISLine -Text '  Also: ASP.NET machine keys, including auto-generated ones; any cloud instance role credentials;'
-        Write-NemesIISLine -Text '  service and database accounts used by the applications; anything else those accounts can reach.'
+        Write-NemesIISLine -Text '  ASP.NET machine keys: regenerate them, including auto-generated ones (the AutoGenKeys registry store), and'
+        Write-NemesIISLine -Text '  invalidate sessions. Stolen keys let an attacker forge ViewState and cookies after the host is patched.'
+        Write-NemesIISLine -Text '  Also: any cloud instance role credentials; service and database accounts used by the applications;'
+        Write-NemesIISLine -Text '  anything else those accounts can reach.'
     }
 
+    $switches = @($Report.LegacyPathSwitches)
+    if ($switches.Count -gt 0) {
+        Write-NemesIISLine
+        Write-NemesIISLine -Text 'FIX OPT-OUT' -Color 'Cyan'
+        Write-NemesIISLine -Text '  Configuration opts out of the stricter path check in Microsoft''s fix. Whether that alone reopens the exploit is' -Color 'Yellow'
+        Write-NemesIISLine -Text '  not established. Remove it unless an application needs it, then recycle the application pool.' -Color 'Yellow'
+        Write-NemesIISList -Item $switches -Limit $limit -Rest 'settings' -Line { param($item) Write-NemesIISLine -Text ('    {0} in {1}' -f $item.Setting, $item.Where) }
+    }
     if ($null -ne $Report.HostState) {
         $state = $Report.HostState
         Write-NemesIISLine
@@ -1394,6 +1697,8 @@ function Write-NemesIISReport {
         else { Write-NemesIISLine -Text ('  State: {0}. {1}' -f $state.Patch.State, $state.Patch.Detail) -Color 'Yellow' }
         if ($state.PendingReboot) { Write-NemesIISLine -Text '  A restart is pending. A .NET update replaces its files and protects running applications only after it.' -Color 'Yellow' }
         if (-not $state.IisInstalled) { Write-NemesIISLine -Text '  IIS is not installed. Microsoft states that other applications using ASP.NET runtime compilation are affected too.' }
+        Write-NemesIISLine -Text '  Also install the December 2026 Windows cumulative update for CVE-2026-145705 (HTTP.sys, "iis2bleed"), which'
+        Write-NemesIISLine -Text '  is reported to leak machine keys. This script does not check it; if it was missing, rotate machine keys.'
         Write-NemesIISLine -Text ('  Fix data: {0}, as read on {1}. Check it for later revisions.' -f $script:NemesIISAdvisory, $script:NemesIISFixDate)
     }
 
@@ -1403,6 +1708,7 @@ function Write-NemesIISReport {
         Write-NemesIISLine -Text '  1. Isolate this host from the network now. Do not restart it or clean it up: that destroys evidence.'
         Write-NemesIISLine -Text '  2. Preserve memory, IIS logs, Temporary ASP.NET Files, the Windows Temp directory and event logs.'
         Write-NemesIISLine -Text '  3. Reset and rotate everything listed above, from a host you trust, and assume it was all taken.'
+        Write-NemesIISLine -Text '     Web shells and scheduled tasks survive patching and restarts; only a rebuild removes what was not found.'
         Write-NemesIISLine -Text '  4. Rebuild the host from known-good media. Patch the rebuilt host before it is reachable again.'
         Write-NemesIISLine -Text '  5. Check every other server those credentials could reach.'
         Write-NemesIISLine
@@ -1414,7 +1720,7 @@ function Write-NemesIISReport {
         Write-NemesIISLine -Text '     requests that ran took over a second and failures took milliseconds.'
         Write-NemesIISLine -Text '  3. If any 200 is not explained, the host is compromised: preserve evidence, rotate everything listed'
         Write-NemesIISLine -Text '     above, and rebuild. Patching will not fix it.'
-        if ($advice -eq 'patched') { Write-NemesIISLine -Text '  4. Only if every 200 is explained can this host be trusted. It already has the fix.' }
+        if ($advice -eq 'patched' -or $advice -eq 'weakened') { Write-NemesIISLine -Text '  4. Only if every 200 and every compile is explained can this host be trusted. It already has the fix.' }
         elseif ($advice -eq 'restart') { Write-NemesIISLine -Text '  4. Only if every 200 is explained: restart to finish installing the fix.' }
         elseif ($advice -eq 'restart-check') { Write-NemesIISLine -Text '  4. Only if every 200 is explained: restart, then run this check again to confirm the fix.' }
         elseif ($advice -eq 'install') { Write-NemesIISLine -Text '  4. Only if every 200 is explained: patch at once with -Patch -Force, then restart.' }
@@ -1424,7 +1730,7 @@ function Write-NemesIISReport {
     } elseif ($verdict -eq 'SUSPECTED') {
         Write-NemesIISLine -Text '  1. Investigate the findings above before trusting this host. If they hold up, treat it as compromised:'
         Write-NemesIISLine -Text '     patching will not fix it, and it must be isolated, its secrets rotated and the host rebuilt.'
-        if ($advice -eq 'patched') { Write-NemesIISLine -Text '  2. If they are explained, no update is needed: this host already has the fix.' }
+        if ($advice -eq 'patched' -or $advice -eq 'weakened') { Write-NemesIISLine -Text '  2. If they are explained, no update is needed: this host already has the fix.' }
         elseif ($advice -eq 'restart') { Write-NemesIISLine -Text '  2. If they are explained, restart to finish installing the fix.' }
         elseif ($advice -eq 'restart-check') { Write-NemesIISLine -Text '  2. If they are explained, restart, then run this check again to confirm the fix.' }
         elseif ($advice -eq 'install') { Write-NemesIISLine -Text '  2. If they are explained, patch at once and restart.' }
@@ -1441,6 +1747,9 @@ function Write-NemesIISReport {
         Write-NemesIISLine -Text '  1. Restart this host to finish installing the fix. Until then running applications use the vulnerable code.'
         Write-NemesIISLine -Text '  2. Run this script again after the restart to confirm.'
         Write-NemesIISLine -Text '  3. Keep watching. The fix protects from now on; it says nothing about what happened before.'
+    } elseif ($advice -eq 'weakened') {
+        Write-NemesIISLine -Text '  1. Remove the fix opt-out listed above unless an application needs it, then recycle the application pool.'
+        Write-NemesIISLine -Text '  2. Keep watching. The fix protects from now on; it says nothing about what happened before it was installed.'
     } elseif ($advice -eq 'patched') {
         Write-NemesIISLine -Text '  1. Nothing to install: this host is at or above Microsoft''s fixed build.'
         Write-NemesIISLine -Text '  2. Keep watching. The fix protects from now on; it says nothing about what happened before it was installed.'
@@ -1518,6 +1827,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
         $patchState = ''
         if ($null -ne $report.HostState) { $patchState = $report.HostState.Patch.State }
+        if ((Get-NemesIISPatchAdvice -HostState $report.HostState) -eq 'weakened') { $patchState = 'Weakened' }
         $finalCode = Get-NemesIISExitCode -Verdict $report.Verdict -Mode $ExitCodeMode -PatchState $patchState
         Write-NemesIISLine -Text (Format-NemesIISSummary -Report $report)
     } catch {

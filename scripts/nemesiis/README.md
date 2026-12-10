@@ -8,6 +8,8 @@
 
 Version 1.0.0 has been field-tested by Luc Sigouin of [Inhouse Support](https://inhouse-support.com/), who ran it unmodified across a managed fleet through NinjaOne: as SYSTEM under Windows PowerShell 5.1, on Windows Server 2012 R2, 2019 and 2022 with .NET Framework 4.7.2 and 4.8. On those servers it read every source it covers, found the installed .NET builds, reported Server 2012 R2 as not listed, as documented, and reported Sysmon as unavailable where it is not installed. With `-Patch` it installed the December 2026 .NET Framework cumulative update through Windows Update on Server 2019 and 2022; that update supersedes the packages named in the advisory, and the script's fallback found it.
 
+Version 1.2.0 adds evidence from wider public reporting, chiefly [Huntress](https://www.huntress.com/blog/nemesiis-exploitation-iis-aspnet) across thousands of servers and an [independent lab reproduction](https://gist.github.com/Blevene/0a1b2c762339ecca1bd0c0d13e7eba20): VB compiler starts matched to exploit requests, reads of the WinSxS page, persistence and post-exploitation tooling, attacker command lines, and configuration that opts out of part of the fix. None of 1.2.0 has run on Windows yet.
+
 Version 1.1.0 fixes what that field run found. A patched host was told to patch. A host whose update was waiting for a restart was told to patch again. Under NinjaOne every verdict but one showed as a failure, and a long report could be cut off. IIS logs in the IIS or NCSA format could not be read properly. A `NO_EVIDENCE` result did not say when no IIS log had been examined. Windows Update errors were reported as bare codes. Version 1.1.0 itself has not yet run on Windows.
 
 Not yet run on Windows: Server 2016 and 2025, Windows 10 and 11, Windows PowerShell 4.0, and a host with evidence of compromise. The evidence logic is tested with synthetic evidence under PowerShell 7 and passes static compatibility analysis for Windows PowerShell 4.0 and 5.1. The compiled-page indicators come from one incident's description, not from a library of samples. Before relying on it, run it on a test server of each Windows version you operate, and with `-Offline` against evidence from a host you know was compromised. Please report what you find.
@@ -50,8 +52,11 @@ pwsh -File ./Invoke-NemesIISCheck.ps1 -Offline -IisLogPath ./LogFiles -AspNetTem
 |---|---|
 | IIS logs | A request whose path carries the injection prefix or reaches the WinSxS webadmin page, with the status the server returned and the time it took. Reads the W3C, IIS and NCSA log formats. When no log could be examined, the output says why: logging not installed, switched off, sent to ETW or binary files only, or no file written in the period. |
 | Temporary ASP.NET Files | Compiled pages and compilation records that name the WinSxS webadmin page, carry the injection prefix, or contain the payload markers. What the injected code did is read from the same files. |
-| Windows Temp directory | A file named like the blind command payload's output, `o_` and six characters, `.txt`. |
-| Process-creation events | Shells and reconnaissance tools started by the IIS worker process, from Security event 4688 or Sysmon event 1. Live hosts only. |
+| Windows Temp directory | A small file named like a command payload's output: `o_` and six characters, `.txt`, or `KB` and digits, `.tmp`. |
+| Process-creation events | Shells and reconnaissance tools started by the IIS worker process, from Security event 4688 or Sysmon event 1. Command lines that show attacker activity: the `NEMESIIS-RCE` marker, a `set /a` arithmetic canary, output redirected to a marker file, or a search for ASP.NET machine keys. The VB compiler, `vbc.exe`, started while serving a logged exploit request: the exploit page is compiled as VB.NET and a request the server rejects starts no compiler. Live hosts only. |
+| File-access events | Security event 4663: the IIS worker reading the WinSxS webadmin page, which IIS does not read in normal use, and whether a compile followed within ten seconds. Recorded only where file auditing is on; see below. Live hosts only. |
+| Web roots, Temp, Startup and scheduled tasks | Tooling left in reported intrusions: `_vti_<6 hex>.aspx` web shells, `C:\ProgramData\netsvc`, attacker tools in Windows Temp, `EdgeComponentStaging`, `MicrosoftEdgeUpdate.cmd` and `<8 hex>_svc.cmd` scripts, a `MicrosoftEdgeUpdateTask<4 hex>` scheduled task, and a Defender exclusion for the miner folder. Page files created in web roots during the period are listed for review without affecting the verdict. Offline, only web roots and Windows Temp. |
+| Configuration | Settings that opt out of the stricter path check in Microsoft's fix. See below. |
 | .NET Framework | Installed builds against Microsoft's fixed builds. Live hosts only. |
 
 When the verdict is `SUSPECTED` or worse, the script lists what to treat as exposed: application pool accounts, configuration files that hold secrets, and certificates with private keys. It names them and never prints a secret.
@@ -64,12 +69,12 @@ By default the exit code is the verdict. Whether an update was installed is in t
 |---|---|---|---|
 | 0 | `NO_EVIDENCE` | Nothing found in what could be examined. Not proof of a clean host. | Installs |
 | 1 | `TARGETED` | Exploit requests logged; none known to have run. | Installs |
-| 2 | `SUSPECTED` | A marker file, a shell started by the worker process, or an exploit request with no logged status. | Refuses unless `-Force` |
-| 3 | `LIKELY_COMPROMISED` | The server answered `200` to an exploit request and no host artifact confirms it. A site that answers `200` to any path is the only innocent explanation. | Refuses unless `-Force` |
-| 4 | `COMPROMISED` | Artifacts on the host show injected code ran. | Always refuses |
+| 2 | `SUSPECTED` | A marker file, a shell started by the worker process, a read of the WinSxS page, or an exploit request with no logged status. | Refuses unless `-Force` |
+| 3 | `LIKELY_COMPROMISED` | The server answered `200` to an exploit request, or started the VB compiler while serving one, and no host artifact confirms that code ran. A compile can fail, and a site that answers `200` to any path explains a `200`. | Refuses unless `-Force` |
+| 4 | `COMPROMISED` | Compiled exploit pages, persistence or post-exploitation tooling, or attacker commands started by the IIS worker. | Always refuses |
 | 10 | none | The check could not complete. Not a clean result. | Does nothing |
 
-In the incident these detections come from, a `200` to an exploit request was confirmed as execution on the host, a `404` meant the request named a WinSxS build the server did not have, and a `500` was a failed attempt. By the server's own timing, a request that ran typically took over a second and a failure took milliseconds.
+In the incident these detections come from, a `200` to an exploit request was confirmed as execution on the host, a `404` meant the request named a WinSxS build the server did not have, and a `500` was a failed attempt. That does not hold in general. Across many intrusions [Huntress](https://www.huntress.com/blog/nemesiis-exploitation-iis-aspnet) found requests answered `404`, `400` and `500` that had compiled, and `200`s that had not run their command; an [independent lab](https://gist.github.com/Blevene/0a1b2c762339ecca1bd0c0d13e7eba20) saw a patched server answer `400`, and a repeat of a successful request answer `500` because the page was already compiled. A `TARGETED` verdict therefore means that nothing on the host shows a request ran, not that every request failed. Compiler and file-access evidence, where the host records it, is stronger than any status.
 
 ## Running from NinjaOne or another remote-management tool
 
@@ -87,7 +92,7 @@ Remote-management tools commonly mark any non-zero exit code as a failure and ke
 | `TARGETED`, whatever the patch state | 1, failure |
 | `SUSPECTED`, `LIKELY_COMPROMISED`, `COMPROMISED` | 2, 3, 4, failure |
 | `NO_EVIDENCE`, below the fixed build | 5, failure |
-| `NO_EVIDENCE`, patch state not confirmed: platform not listed, build unreadable, or not read | 6, failure |
+| `NO_EVIDENCE`, patch state not confirmed: platform not listed, build unreadable, not read, or configuration opts out of part of the fix | 6, failure |
 | No verdict reached | 10, failure |
 
 A failure therefore means evidence, or a host not confirmed patched. The run that installs the update still exits 5, because the fix takes effect only after a restart; the first check after the restart clears it. Windows Server 2012 R2 and other platforms the advisory omits always exit 6. Alert on any code above 0 and alert on 10 separately, and do not attach automatic remediation: a compromised host must not be patched or restarted automatically.
@@ -136,7 +141,23 @@ The script needs Windows PowerShell 4.0 or later, or PowerShell 7.
 
 The script never restarts the host. **Microsoft requires a restart for the fix to take effect**, and until then running applications still use the vulnerable code. A .NET update replaces its files at the restart, so a host checked between install and restart still reads as below the fixed build. When a restart is pending the script says to restart and check again, rather than to patch. Restart, then run the script again to confirm the fixed build.
 
+Also install the December 2026 Windows cumulative update for [CVE-2026-145705](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705), an HTTP.sys information disclosure that Microsoft says can expose a privileged process's heap memory and Huntress reports can leak ASP.NET machine keys. This script does not check it. If it was missing, or the host shows any sign of compromise, regenerate the machine keys, including auto-generated ones held in the registry, and invalidate existing sessions: stolen keys let an attacker forge ViewState and authentication cookies after the host is patched.
+
 When Windows Update fails, the output gives the error code and, for common ones, the likely cause. For example, `0x80072F8F` means a secure connection to the update server failed, usually because of the server's clock, TLS 1.2 support or root certificates.
+
+## Fix opt-out
+
+An [independent comparison](https://gist.github.com/Blevene/0a1b2c762339ecca1bd0c0d13e7eba20) of the patched and unpatched `System.Web.dll` found that Microsoft's fix can be switched off per application: `aspnet:UseLegacySuspiciousPhysicalPathCheck` in `appSettings`, or the AppContext switch `Switch.System.Web.UseLegacySuspiciousPhysicalPathCheck`, restores the older path check. The script looks for either in `machine.config`, the root `web.config`, each site's `web.config` and the AppContext registry key, and lists what it finds under FIX OPT-OUT. Whether the opt-out alone reopens the exploit has not been established, so a patched host with it set is reported as unconfirmed rather than vulnerable. Remove it unless an application needs it.
+
+## Evidence worth turning on
+
+Most of the strongest evidence exists only if the host records it. Without it, the script falls back to logs and files, and says so in its coverage.
+
+- **Process creation with command lines.** Security event 4688 with "Include command line in process creation events", or Sysmon event 1. This gives the compiler and attacker-command evidence.
+- **File auditing on the WinSxS page.** Successful "Audit File System" events plus a ReadData audit entry (SACL) on the `default.aspx` files under `WinSxS\*netfx4-aspnet_webadmin*`. This gives event 4663, which [Huntress](https://www.huntress.com/blog/nemesiis-exploitation-iis-aspnet) validated as a high-confidence sign that a request reached the exploit's target page.
+- **Sysmon file events** (11 and 23) under `Temporary ASP.NET Files`, which keep compiler output that ASP.NET deletes.
+
+A page compiles once. A repeat of a successful exploit request starts no compiler, so the absence of compiler events does not show that nothing ran.
 
 ## Limits
 
@@ -149,8 +170,17 @@ When Windows Update fails, the output gives the error code and, for common ones,
 - A `TARGETED` host that is now patched may have been unpatched when the requests arrived. The verdict rests on the absence of any sign that one ran.
 - An authorised scanner that proved the flaw by running a marker payload leaves the same evidence. Confirm who sent the requests before standing down.
 - The five source addresses in the script are context from one incident on 2026-12-09. They are not proof and not a blocklist.
+- The persistence checks look for names reported in particular intrusions. An attacker can choose other names, so finding none says little; a rebuild is the only sure removal.
+- Event 4688 names the parent process on Windows Server 2016 and later only, and carries command lines only where that policy is on.
 
 For network detections of the same activity, see the [incident mapping](../../COVERAGE.md#nemesiis-incident-december-2026).
+
+## Sources
+
+- [Huntress: Exploitation of NemesIIS (CVE-2026-142748) Targets IIS Servers Running ASP.NET](https://www.huntress.com/blog/nemesiis-exploitation-iis-aspnet): status codes, the compiler footprint, persistence, machine-key theft and iis2bleed. Its [indicators](https://github.com/huntresslabs/threat-intel/blob/main/2026/2026-12/20261210_IoC_NemesIIS.csv) are MIT licensed and feed the network detections; its Sigma and YARA rules are linked from the post.
+- [Independent reproduction, patch comparison and detection validation](https://gist.github.com/Blevene/0a1b2c762339ecca1bd0c0d13e7eba20): the fix opt-out, the cold-compile behaviour and the patched server's `400`.
+- [NemesIIS vendor watchlist](https://github.com/malwarejake/nemesiis-vendor-watchlist) (CC0): vendor products that ship on IIS with ASP.NET, for deciding which servers to check first.
+- [Public proof of concept](https://github.com/dinosn/CVE-2026-142748) (MIT): the `X-NemesIIS` response header and User-Agent recognised by the network detections.
 
 ## Tests
 

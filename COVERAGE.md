@@ -67,17 +67,22 @@ Exploitation of CVE-2026-142748 was worked first-hand on 9-10 December 2026. One
 | VB.NET in the path, with raw or encoded U+2028 between statements and spaces, `+` or `%20` inside them | `NemesIIS_Code_Injection_Path`, in any order | `1004840`, `1004841`, in any order |
 | Cookieless token with a trailing `/..` | `NemesIIS_Cookieless_Traversal` | `1004842` |
 | WinSxS webadmin target | `NemesIIS_WinSxS_Path`; `NemesIIS_WinSxS_Burst` for three paths from one client, or paths from more than one client to one server | `1004843` |
-| `200` (executed), `404` (wrong build), `500` (failed) | Status, body length and delay on every request notice; `NemesIIS_Likely_Execution` on `200` | `1004850` on `200` |
-| Response header `X-Marker: hackedhacked` or `pwned`, `X-VulTriggered`; body beginning `NEMESIIS-RCE:`; `RCE:` in the response to an exploit path | `NemesIIS_Response_Marker` | `1004851`-`1004854` |
+| Status: here `200` was execution, `404` a wrong build, `500` a failed attempt; elsewhere each has misled | Status, body length and delay on every request notice; `NemesIIS_Likely_Execution` on `200` | `1004850` on `200` |
+| Response header `X-Marker: hackedhacked` or `pwned`, `X-VulTriggered`, or the public proof of concept's `X-NemesIIS`; body beginning `NEMESIIS-RCE:`; `RCE:` in the response to an exploit path | `NemesIIS_Response_Marker` | `1004851`-`1004854`, `1004862` |
+| Backslash traversal chain straight after the `?`, which the cookieless rewrite carries into the path | `NemesIIS_Suspicious_Path` | `1004863` |
+| The public proof of concept's User-Agent, `nemesiis-cve-2026-142748-poc` | `NemesIIS_Marker_Header` | `1004864` |
 | Command or file path supplied in request header `X-Cmd` or `X-Path` | `NemesIIS_Input_Header`, value not logged | `1004855`, `1004856` |
 | Payload purpose: marker, command execution, file read, key use, out-of-band input, separator evasion | Capability in `sub` | Not classified |
 | `POST` with a small `text/plain` body, no `User-Agent`, IP-literal `Host` | Request shape in `sub`; not an alert | Not covered |
 | The same request on the inner leg of a reverse proxy | Forwarded client in `src` and `sub`; burst keyed on it | Alerts on both legs; client not extracted |
 | Five source addresses | [nemesiis.intel](nemesiis.intel): four confirmed, one probable | `1004857`, `1004858`, once per pair per hour |
+| Post-exploitation infrastructure [reported by Huntress](https://www.huntress.com/blog/nemesiis-exploitation-iis-aspnet) from other intrusions: 11 addresses, 4 names, 20 URLs, 17 file hashes | [huntress-nemesiis.intel](huntress-nemesiis.intel) | `1004865` (address), `1004866` (DNS query), `1004867` (TLS server name) |
 | Three client JA3 values, uniqueness not assessed | Annotated by the hunt when `ssl.log` carries JA3 | Optional `1004859`-`1004861` |
 | A new source opening many one-request TLS connections, first across several servers and then to a few | [hunt-fanout.rb](hunt-fanout.rb) over `conn` and `ssl` logs | Not covered |
 
 An exploit path, for the outcome findings, is the quote prefix or the WinSxS webadmin path; Zeek also accepts a code-injection path. A `302` to a cookieless request is ASP.NET's ordinary redirect and is not an outcome finding. On a persistent connection the status is tied to its own request: Zeek pairs transactions in order, and Suricata uses transactional rules because a flowbit would credit a later `200` to an earlier exploit request.
+
+The status mapping above held in this incident and is not a general rule. Across thousands of servers, [Huntress](https://www.huntress.com/blog/nemesiis-exploitation-iis-aspnet) found that a `404` or `400` on a crafted path does not show a server is patched, since the WinSxS folder that works depends on the server's build and attackers try several within a second; that some `500`s compiled; and that some `200`s compiled without starting the intended process. An [independent lab reproduction](https://gist.github.com/Blevene/0a1b2c762339ecca1bd0c0d13e7eba20) recorded `400` from a patched server and `500` when a successful request was repeated against a page that was already compiled. The outcome findings are therefore leads. The [host check](scripts/nemesiis/) adds stronger evidence: the IIS worker starting the VB compiler while serving a logged exploit request, which a rejected request does not cause.
 
 Limits:
 
@@ -89,4 +94,8 @@ Limits:
 - Zeek reads `X-Forwarded-For` only when the connection comes from a local address, and takes the right-most address that is not local. Earlier entries are client-supplied. Configure `Site::local_nets`; RFC 5737 documentation ranges are local by default in Zeek, which matters only in replay.
 - `X-Cmd` or `X-Path` on an ordinary path is silent by design: the names are generic and the finding depends on the exploit path.
 - The JA3 signatures load but have no positive fixture, and Zeek's intel framework has no JA3 type without an additional package, so the values are not in the Zeek feed.
+- Log pipelines lose parts of the request. Zeek's `http.log` cuts fields at 4,096 bytes by default (`Log::default_max_field_string_bytes`), one lab's pipeline cut the URI at about 460 characters, and some IIS log decoders turn `+` into spaces and drop the cookieless token. The Zeek detections inspect the request event, not the log, and matched a 2.4 KB path in replay; hunts over logs inherit those limits.
+- The backslash chain rule matches `?` followed directly by three or more `..\` steps. Path traversal scanners usually put a parameter name between the two, but a scanner that does not would match.
+- The Huntress indicators come from other organisations' intrusions and include a cloud storage bucket and a Cloudflare Workers name. They are hunt context with the same review date as the incident's addresses, not a blocklist. `un.info.np` is a legitimate site that hosted a web shell, so only its URL is listed; `watchtowr.com`, which Huntress's file lists as a reference, is left out. URL and file-hash matches need visible HTTP and Zeek's file hashing.
+- WSUS and RD Web Access run on IIS with ASP.NET and appear in exploitation reports. The shared hunt's `external_wsus_port` and `wsus_admin_uri` findings show external reach to WSUS servers; the [NemesIIS vendor watchlist](https://github.com/malwarejake/nemesiis-vendor-watchlist) lists other products that ship on IIS with ASP.NET, as a guide to which servers to check first.
 - Cloud-metadata probing from a compromised server was evaluated as a network detection and rejected. Link-local metadata requests did not reach the sensor, and metadata hostnames were resolved routinely by legitimate software. It would need a per-host baseline.

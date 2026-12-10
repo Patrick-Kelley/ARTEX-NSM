@@ -458,6 +458,147 @@ Describe 'Missing IIS logs' {
     }
 }
 
+Describe 'Attacker commands' {
+    It 'recognises <Name>' -ForEach @(
+        @{ Name = 'the scanner check marker'; Image = 'C:\Windows\System32\cmd.exe'; Command = 'cmd /c echo NEMESIIS-RCE:ab12 & whoami'; Expected = 'exploit marker' }
+        @{ Name = 'an arithmetic canary'; Image = 'C:\Windows\System32\cmd.exe'; Command = 'cmd /c whoami&echo RCE:&set /a 76275764-1'; Expected = 'arithmetic canary' }
+        @{ Name = 'a four-digit sum canary'; Image = 'C:\Windows\System32\cmd.exe'; Command = 'cmd /c set /a 1234+5678 > C:\Windows\Temp\abc.txt'; Expected = 'arithmetic canary' }
+        @{ Name = 'output redirected to a marker file'; Image = 'C:\Windows\System32\cmd.exe'; Command = 'cmd /c ipconfig > C:\Windows\TEMP\o_ab12cd.txt 2>&1'; Expected = 'payload marker file' }
+        @{ Name = 'output redirected to a KB file'; Image = 'C:\Windows\System32\cmd.exe'; Command = 'cmd /c whoami > C:\Windows\Temp\KB5049981.tmp'; Expected = 'payload marker file' }
+        @{ Name = 'a machine-key search'; Image = 'C:\Windows\System32\findstr.exe'; Command = 'findstr /si /m "connectionString machineKey" C:\inetpub\wwwroot\*'; Expected = 'machine keys' }
+        @{ Name = 'a registry query for auto-generated keys'; Image = 'C:\Windows\System32\reg.exe'; Command = 'reg query "HKLM\SOFTWARE\Microsoft\ASP.NET\4.0.30319.0\AutoGenKeys" /s'; Expected = 'auto-generated machine keys' }
+        @{ Name = 'machineKey decryption'; Image = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\aspnet_regiis.exe'; Command = 'aspnet_regiis -pdf system.web/machineKey C:\inetpub\wwwroot'; Expected = 'decryption of the machineKey' }
+        @{ Name = 'a machineKey read through appcmd'; Image = 'C:\Windows\System32\inetsrv\appcmd.exe'; Command = 'appcmd list config /section:machineKey'; Expected = 'machineKey configuration' }
+    ) {
+        Get-NemesIISCommandFinding -Image $Image -CommandLine $Command | Should -Match $Expected
+    }
+
+    It 'ignores <Name>' -ForEach @(
+        @{ Name = 'an ordinary command'; Image = 'C:\Windows\System32\cmd.exe'; Command = 'cmd /c dir C:\inetpub' }
+        @{ Name = 'set /a on a small number'; Image = 'C:\Windows\System32\cmd.exe'; Command = 'cmd /c set /a 1+2' }
+        @{ Name = 'a findstr without key terms'; Image = 'C:\Windows\System32\findstr.exe'; Command = 'findstr /i error C:\logs\app.log' }
+        @{ Name = 'a registry query elsewhere'; Image = 'C:\Windows\System32\reg.exe'; Command = 'reg query HKLM\SOFTWARE\Microsoft\Windows' }
+        @{ Name = 'only an image'; Image = 'C:\Windows\System32\whoami.exe'; Command = '' }
+    ) {
+        Get-NemesIISCommandFinding -Image $Image -CommandLine $Command | Should -Be ''
+    }
+}
+
+Describe 'Compiler evidence' {
+    It 'matches a compile inside the time an exploit request took, and none outside it' {
+        $requests = @(
+            [pscustomobject]@{ TimeUtc = '2026-12-09 09:00:10'; TimeTakenMs = '3350'; Status = '500' }
+            [pscustomobject]@{ TimeUtc = '2026-12-09 10:00:00'; TimeTakenMs = '12'; Status = '404' }
+            [pscustomobject]@{ TimeUtc = ''; TimeTakenMs = ''; Status = '200' }
+        )
+        $compiles = @((ConvertFrom-NemesIISUtcText -Text '2026-12-09 09:00:07'), (ConvertFrom-NemesIISUtcText -Text '2026-12-09 09:59:00'))
+        $found = @(Measure-NemesIISCompileMatch -Request $requests -Compile $compiles)
+        $found.Count | Should -Be 1
+        $found[0].Status | Should -Be '500'
+        @(Measure-NemesIISCompileMatch -Request $requests -Compile @()).Count | Should -Be 0
+    }
+
+    It 'matches a WinSxS read followed by a compile within ten seconds' {
+        $reads = @((ConvertFrom-NemesIISUtcText -Text '2026-12-09 09:00:00'), (ConvertFrom-NemesIISUtcText -Text '2026-12-09 11:00:00'))
+        $compiles = @((ConvertFrom-NemesIISUtcText -Text '2026-12-09 09:00:04'), (ConvertFrom-NemesIISUtcText -Text '2026-12-09 11:00:30'))
+        @(Measure-NemesIISCarrierCompile -Read $reads -Compile $compiles).Count | Should -Be 1
+    }
+
+    It 'recognises the WinSxS webadmin page in an event path' {
+        Test-NemesIISCarrierPath -Path 'C:\Windows\WinSxS\amd64_netfx4-aspnet_webadmin_b03f5f7f11d50a3a_4.0.00002.0_none_00000000000000b2\default.aspx' | Should -BeTrue
+        Test-NemesIISCarrierPath -Path 'C:\inetpub\wwwroot\default.aspx' | Should -BeFalse
+    }
+}
+
+Describe 'Persistence' {
+    BeforeAll {
+        $script:Tree = Join-Path $TestDrive 'host'
+        foreach ($folder in @('wwwroot/aspnet_client/system_web', 'wwwroot/_vti_bin', 'Windows/Temp', 'ProgramData/netsvc', 'Users/web/AppData/Local/Temp/EdgeComponentStaging', 'Startup', 'Tasks/Microsoft', 'clean/wwwroot', 'clean/Temp', 'clean/Tasks')) {
+            New-Item -ItemType Directory -Force -Path (Join-Path $script:Tree $folder) | Out-Null
+        }
+        Set-Content -LiteralPath (Join-Path $script:Tree 'wwwroot/aspnet_client/system_web/_vti_a1b2c3.aspx') -Value '<%@ Page %>'
+        Set-Content -LiteralPath (Join-Path $script:Tree 'wwwroot/_vti_bin/_vti_inf.html') -Value 'FrontPage'
+        Set-Content -LiteralPath (Join-Path $script:Tree 'wwwroot/new.aspx') -Value '<%@ Page %>'
+        Set-Content -LiteralPath (Join-Path $script:Tree 'Windows/Temp/gp.exe') -Value 'x'
+        Set-Content -LiteralPath (Join-Path $script:Tree 'Windows/Temp/1a2b3c4d_svc.cmd') -Value 'x'
+        Set-Content -LiteralPath (Join-Path $script:Tree 'Startup/MicrosoftEdgeUpdate.cmd') -Value 'x'
+        Set-Content -LiteralPath (Join-Path $script:Tree 'Tasks/MicrosoftEdgeUpdateTaskA1B2') -Value 'x'
+        Set-Content -LiteralPath (Join-Path $script:Tree 'Tasks/MicrosoftEdgeUpdateTaskMachineCore{B1C2D3E4-0000-0000-0000-000000000000}') -Value 'x'
+        Set-Content -LiteralPath (Join-Path $script:Tree 'clean/wwwroot/default.aspx') -Value 'x'
+        Set-Content -LiteralPath (Join-Path $script:Tree 'clean/Tasks/MicrosoftEdgeUpdateTaskMachineUA') -Value 'x'
+        (Get-Item -LiteralPath (Join-Path $script:Tree 'clean/wwwroot/default.aspx')).CreationTimeUtc = [datetime]'2025-01-01'
+    }
+
+    It 'finds each reported artifact and nothing that only looks alike' {
+        $found = Find-NemesIISPersistence -WebRoot @((Join-Path $script:Tree 'wwwroot')) -WindowsTemp (Join-Path $script:Tree 'Windows/Temp') `
+            -ProgramData (Join-Path $script:Tree 'ProgramData') -StartupDir @((Join-Path $script:Tree 'Startup')) `
+            -TempDir @((Join-Path $script:Tree 'Users/web/AppData/Local/Temp')) -TaskDir (Join-Path $script:Tree 'Tasks') `
+            -DefenderExclusion @('C:\ProgramData\netsvc', 'C:\Backups') -SinceUtc ([datetime]'2026-12-01')
+        @($found.Artifacts | ForEach-Object { '{0} | {1}' -f $_.Kind, (Split-Path $_.Path -Leaf) } | Sort-Object) | Should -Be @(
+            'attacker tool in Windows Temp | gp.exe',
+            'cryptominer folder | netsvc',
+            'Microsoft Defender exclusion for the cryptominer folder | netsvc',
+            'persistence script | 1a2b3c4d_svc.cmd',
+            'persistence script in a Startup folder | MicrosoftEdgeUpdate.cmd',
+            'scheduled task named like the backdoor''s | MicrosoftEdgeUpdateTaskA1B2',
+            'staging folder of a Python backdoor | EdgeComponentStaging',
+            'web shell named like those dropped in NemesIIS intrusions | _vti_a1b2c3.aspx'
+        )
+        @($found.RecentPages | ForEach-Object { Split-Path $_.Path -Leaf }) | Should -Be @('new.aspx')
+    }
+
+    It 'finds nothing on a clean host' {
+        $found = Find-NemesIISPersistence -WebRoot @((Join-Path $script:Tree 'clean/wwwroot')) -WindowsTemp (Join-Path $script:Tree 'clean/Temp') `
+            -TaskDir (Join-Path $script:Tree 'clean/Tasks') -DefenderExclusion @('C:\Backups') -SinceUtc ([datetime]'2026-12-01')
+        @($found.Artifacts).Count | Should -Be 0
+        @($found.RecentPages).Count | Should -Be 0
+    }
+
+    It 'treats a small KB<digits>.tmp in Windows Temp as a marker file, and a large one as not' {
+        $temp = New-Item -ItemType Directory -Force -Path (Join-Path $TestDrive 'kbtemp')
+        Set-Content -LiteralPath (Join-Path $temp 'KB5049981.tmp') -Value 'nt authority\network service'
+        [System.IO.File]::WriteAllBytes((Join-Path $temp 'KB5049982.tmp'), (New-Object byte[] 70000))
+        @(Find-NemesIISMarkerFile -Directory $temp -SinceUtc ([datetime]'2000-01-01') | ForEach-Object { Split-Path $_.Path -Leaf }) | Should -Be @('KB5049981.tmp')
+    }
+}
+
+Describe 'Fix opt-out' {
+    It 'finds <Name>' -ForEach @(
+        @{ Name = 'the appSettings opt-out'; Xml = '<configuration><appSettings><add key="aspnet:UseLegacySuspiciousPhysicalPathCheck" value="True" /></appSettings></configuration>'; Count = 1 }
+        @{ Name = 'the AppContext switch in appSettings'; Xml = '<configuration><appSettings><add key="AppContext.SetSwitch:Switch.System.Web.UseLegacySuspiciousPhysicalPathCheck" value="true" /></appSettings></configuration>'; Count = 1 }
+        @{ Name = 'the AppContext switch in runtime overrides'; Xml = '<configuration><runtime><AppContextSwitchOverrides value="Switch.A=false;Switch.System.Web.UseLegacySuspiciousPhysicalPathCheck=true" /></runtime></configuration>'; Count = 1 }
+        @{ Name = 'nothing when the opt-out is false'; Xml = '<configuration><appSettings><add key="aspnet:UseLegacySuspiciousPhysicalPathCheck" value="false" /></appSettings></configuration>'; Count = 0 }
+        @{ Name = 'nothing in a file that cannot be parsed'; Xml = '<configuration><appSettings>'; Count = 0 }
+    ) {
+        $file = Join-Path $TestDrive ('optout-{0}.config' -f [guid]::NewGuid())
+        Set-Content -LiteralPath $file -Value $Xml
+        @(Find-NemesIISLegacyPathSwitch -ConfigFile @($file, (Join-Path $TestDrive 'missing.config')) -RegistryValue @{}).Count | Should -Be $Count
+    }
+
+    It 'finds the registry switch' {
+        @(Find-NemesIISLegacyPathSwitch -ConfigFile @() -RegistryValue @{ 'HKLM:\SOFTWARE\Microsoft\.NETFramework\AppContext' = 'true' }).Count | Should -Be 1
+    }
+
+    It 'reports a patched host with an opt-out as weakened, and Attention mode cannot confirm it' {
+        $state = New-HostState -Build '4.8.4813.0' -Pending $false
+        $state | Add-Member -NotePropertyName 'LegacyPathSwitches' -NotePropertyValue @([pscustomobject]@{ Where = 'web.config'; Setting = 'aspnet:UseLegacySuspiciousPhysicalPathCheck' })
+        Get-NemesIISPatchAdvice -HostState $state | Should -Be 'weakened'
+        Get-NemesIISExitCode -Verdict 'NO_EVIDENCE' -Mode 'Attention' -PatchState 'Weakened' | Should -Be 6
+    }
+}
+
+Describe 'New evidence in the verdict' {
+    It 'grades <Name> as <Expected>' -ForEach @(
+        @{ Name = 'persistence alone'; Values = @{ Persistence = 1 }; Expected = 'COMPROMISED' }
+        @{ Name = 'an attacker command alone'; Values = @{ CommandFindings = 1 }; Expected = 'COMPROMISED' }
+        @{ Name = 'a compiled exploit request'; Values = @{ CompiledRequests = 1; Attempts = 1 }; Expected = 'LIKELY_COMPROMISED' }
+        @{ Name = 'a compiled request with a marker file'; Values = @{ CompiledRequests = 1; Attempts = 1; MarkerFiles = 1 }; Expected = 'COMPROMISED' }
+        @{ Name = 'a WinSxS read alone'; Values = @{ CarrierReads = 1 }; Expected = 'SUSPECTED' }
+    ) {
+        Get-NemesIISVerdict @Values | Should -Be $Expected
+    }
+}
+
 Describe 'Windows Update errors' {
     It 'explains <Code>' -ForEach @(
         @{ Code = '0x80072F8F'; Expected = 'date and time, TLS 1.2' }
@@ -569,6 +710,7 @@ Describe 'Collected evidence' {
             $run.Text | Should -Not -Match 'PATCHING WILL NOT FIX'
             $run.Text | Should -Match 'Confirm the fix is installed'
             $run.Text | Should -Not -Match 'Patch now'
+            $run.Text | Should -Match 'A 404, 400 or 500 does not prove a request failed'
         }
     }
 
@@ -629,6 +771,25 @@ Describe 'Collected evidence' {
             $null = & (Get-Process -Id $PID).Path @arguments *>&1
             $LASTEXITCODE | Should -Be 0
             (Get-Content -LiteralPath $target -Raw | ConvertFrom-Json).Verdict | Should -Be 'NO_EVIDENCE'
+        }
+    }
+
+    Context 'from a host with a web shell and an opt-out of the fix' {
+        It 'reports compromise from the web shell alone, refuses to patch and shows the opt-out' {
+            $root = Join-Path $TestDrive 'webshell'
+            New-Evidence -Root $root -Outcome 'attempted'
+            $client = New-Item -ItemType Directory -Force -Path (Join-Path $root 'wwwroot/aspnet_client/system_web')
+            Set-Content -LiteralPath (Join-Path $client '_vti_0f9e8d.aspx') -Value '<%@ Page %>'
+            Set-Content -LiteralPath (Join-Path $root 'wwwroot/web.config') -Value '<configuration><appSettings><add key="aspnet:UseLegacySuspiciousPhysicalPathCheck" value="true" /></appSettings></configuration>'
+            $run = Invoke-Check -Root $root -Extra @('-Patch')
+            $run.Exit | Should -Be 4
+            $run.Report.Verdict | Should -Be 'COMPROMISED'
+            @($run.Report.Persistence).Count | Should -Be 1
+            $run.Text | Should -Match 'These survive patching'
+            $run.Text | Should -Match 'REFUSED\. This host is compromised'
+            $run.Text | Should -Match 'FIX OPT-OUT'
+            $run.Text | Should -Match 'aspnet:UseLegacySuspiciousPhysicalPathCheck'
+            $run.Text | Should -Match '\| persistence: 1'
         }
     }
 

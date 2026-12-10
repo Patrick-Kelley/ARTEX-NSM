@@ -64,7 +64,7 @@ jq -e '
    [$clients[] as $client | (1004840,1004841,1004842,1004843,1004849) | [., $client]]) - . == []
 ' "$work/alerts.json"
 jq -e '
-  map(select(.[0] >= 1004850)) | sort ==
+  map(select(.[0] >= 1004850 and .[0] <= 1004861)) | sort ==
   ([[1004850,"192.0.2.60"],[1004850,"192.0.2.61"],[1004850,"192.0.2.96"],
     [1004850,"198.51.100.20"],[1004850,"198.51.100.20"],
     [1004851,"192.0.2.70"],[1004851,"192.0.2.71"],[1004852,"192.0.2.72"],
@@ -73,7 +73,15 @@ jq -e '
     [1004857,"134.209.214.41"],[1004857,"137.184.195.44"],
     [1004857,"79.133.42.141"],[1004857,"91.224.92.155"],
     [1004858,"75.127.14.90"]] +
+   [[1004850,"192.0.2.97"]] +
    [range(70;77) | [1004850,"192.0.2.\(.)"]] | sort)
+' "$work/alerts.json"
+jq -e '
+  map(select(.[0] >= 1004862)) | unique ==
+  ([[1004862,"192.0.2.97"],[1004864,"192.0.2.97"],
+    [1004865,"198.51.100.44"],[1004865,"198.51.100.47"],
+    [1004866,"198.51.100.45"],[1004867,"198.51.100.46"],[1004863,"198.51.100.20"]] +
+   (["60","61","77","78","79","80","81"] | map([1004863,"192.0.2." + .])) | sort)
 ' "$work/alerts.json"
 jq -e 'all(.[]; .[1] | test("^192\\.0\\.2\\.9[0-4]$") | not)' "$work/alerts.json"
 mkdir path-limit
@@ -96,7 +104,7 @@ jq -s 'map(select(.note | startswith("LocalNSM::NemesIIS_")) |
 jq -e '
   map(select(.note == "Likely_Execution") | [.client, .src]) | sort ==
   ([["192.0.2.60","192.0.2.60"],["192.0.2.61","192.0.2.61"],["192.0.2.96","192.0.2.96"],
-    ["198.51.100.20","192.0.2.60"],["198.51.100.20","192.0.2.61"]] +
+    ["198.51.100.20","192.0.2.60"],["198.51.100.20","192.0.2.61"],["192.0.2.97","192.0.2.97"]] +
    [range(70;77) | "192.0.2.\(.)" | [., .]] | sort)
 ' findings.json
 jq -e 'all(.[] | select(.note == "Likely_Execution"); .status == 200 and (.msg | contains("likely executed")))' findings.json
@@ -127,7 +135,13 @@ jq -e '
    ["192.0.2.71","response header X-Marker: pwned"],
    ["192.0.2.72","response header X-VulTriggered"],
    ["192.0.2.73","response body begins NEMESIIS-RCE:"],
-   ["192.0.2.74","response body contains RCE: after an exploit path"]]
+   ["192.0.2.74","response body contains RCE: after an exploit path"],
+   ["192.0.2.97","response header X-NemesIIS (public proof of concept)"]]
+' findings.json
+jq -e '
+  any(.[]; .client == "192.0.2.97" and .note == "Marker_Header" and .kind == "User-Agent of the public proof of concept") and
+  (map(select(.kind == "backslash traversal chain after the query delimiter") | .client) | unique ==
+    ["192.0.2.60","192.0.2.61","192.0.2.77","192.0.2.78","192.0.2.79","192.0.2.80","192.0.2.81","198.51.100.20"])
 ' findings.json
 jq -e '
   map(select(.note == "Input_Header") | [.client, .kind]) | sort ==
@@ -159,8 +173,10 @@ jq -e 'any(.[]; .client == "192.0.2.80" and (.msg | endswith("no response seen")
 jq -e 'all(.[]; .client | test("^192\\.0\\.2\\.9[0-4]$") | not)' findings.json
 jq -es '
   map([.["seen.indicator"], (.sources | join(","))]) | unique ==
-  [["134.209.214.41","Incident-NemesIIS-confirmed"],["137.184.195.44","Incident-NemesIIS-confirmed"],
-   ["75.127.14.90","Incident-NemesIIS-probable"],["79.133.42.141","Incident-NemesIIS-confirmed"],
-   ["91.224.92.155","Incident-NemesIIS-confirmed"]]
+  [["129.226.91.205","Huntress-NemesIIS"],["134.209.214.41","Incident-NemesIIS-confirmed"],
+   ["137.184.195.44","Incident-NemesIIS-confirmed"],["149.104.111.71","Huntress-NemesIIS"],
+   ["149.104.111.71/x","Huntress-NemesIIS"],["75.127.14.90","Incident-NemesIIS-probable"],
+   ["79.133.42.141","Incident-NemesIIS-confirmed"],["91.224.92.155","Incident-NemesIIS-confirmed"],
+   ["c05.45-39-198-18.sslip.io","Huntress-NemesIIS"],["td-pool-01.f1push-eino.workers.dev","Huntress-NemesIIS"]]
 ' intel.log
 echo 'PASS: NemesIIS Zeek and Suricata replay'

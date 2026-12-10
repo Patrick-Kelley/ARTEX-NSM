@@ -321,4 +321,26 @@ for index, source in enumerate(('91.224.92.155', '79.133.42.141', '134.209.214.4
                                 '137.184.195.44', '75.127.14.90', '91.224.92.155')):
     exchange_stream(source, '198.51.100.40', 41100 + index, [], dport=443)
 
+# The public proof of concept: its User-Agent on the request, its header on the response.
+poc = stored_uri(('r.Write(<NEMESIIS-R>)', 'r.Write(<CE:>)', 'r.Headers(<X-NemesIIS>)=<0a1b2c3d>', 'r.Flush', 'r.End'))
+exchange_stream('192.0.2.97', web, 41097,
+                [(get(poc, 'User-Agent: nemesiis-cve-2026-142748-poc\r\n'), reply(200, b'', ('X-NemesIIS: 0a1b2c3d',)))])
+
+# Contact from local hosts with post-exploitation infrastructure reported by Huntress.
+from scapy.all import UDP, DNS, DNSQR
+from scapy.layers.tls.record import TLS
+from scapy.layers.tls.handshake import TLSClientHello
+from scapy.layers.tls.extensions import TLS_Ext_ServerName, ServerName
+
+exchange_stream('198.51.100.44', '129.226.91.205', 41200, [], dport=8081)
+query = (Ether(src='02:00:00:00:00:01', dst='02:00:00:00:00:02') / IP(src='198.51.100.45', dst='192.0.2.53') /
+         UDP(sport=41201, dport=53) / DNS(id=4120, rd=1, qd=DNSQR(qname='td-pool-01.f1push-eino.workers.dev')))
+clock[0] += 0.01
+query.time = clock[0]
+all_packets.append(query)
+hello = bytes(TLS(msg=[TLSClientHello(ext=[TLS_Ext_ServerName(servernames=[ServerName(servername=b'c05.45-39-198-18.sslip.io')])])]))
+exchange_stream('198.51.100.46', '203.0.113.50', 41202, [(hello, None)], dport=443)
+exchange_stream('198.51.100.47', '149.104.111.71', 41203,
+                [(b'GET /x HTTP/1.1\r\nHost: 149.104.111.71\r\n\r\n', reply(404, b'missing'))])
+
 wrpcap(sys.argv[1], all_packets)
