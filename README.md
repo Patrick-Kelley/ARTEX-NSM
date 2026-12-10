@@ -43,6 +43,10 @@ LOCAL_NETS=198.51.100.0/24 ruby hunt-fanout.rb conn.log ssl.log
 - [local-http.rules](local-http.rules): Suricata SIDs `1004801` and `1004802` match the replay header and a reported placeholder object as a final path component, not a mention in a query string.
 - [local-sni.rules](local-sni.rules): SIDs `1004803` and `1004804` match exact reported infrastructure names in visible TLS SNI. Historical infrastructure matches are context, not blocking recommendations.
 
+## Host scripts
+
+[scripts/nemesiis/](scripts/nemesiis/) holds a PowerShell check for Windows hosts. It looks for evidence that CVE-2026-142748 was exploited, lists what to treat as exposed, and installs Microsoft's update only when no evidence of compromise is found. **Patching does not fix a compromised host.** The script has not yet been run on Windows; read its [README](scripts/nemesiis/README.md) before relying on it.
+
 ## Offline replay
 
 For DNS-to-TCP correlation, the sensor must see client-side DNS and the subsequent TCP handshake with the same client address on the same Zeek worker. Resolver-only or encrypted DNS, cached responses not seen by the sensor, IPv6 answers, and CNAME-only matches are not covered. NAT and shared hosting can make the association ambiguous. No HTTP decoding or TLS decryption is needed for this correlation.
