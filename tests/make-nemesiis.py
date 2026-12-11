@@ -339,8 +339,23 @@ clock[0] += 0.01
 query.time = clock[0]
 all_packets.append(query)
 hello = bytes(TLS(msg=[TLSClientHello(ext=[TLS_Ext_ServerName(servernames=[ServerName(servername=b'c05.45-39-198-18.sslip.io')])])]))
+# Scapy fills the ClientHello random on each run, so a rerun differs in those bytes. When adding
+# conversations, append their records to the committed capture instead of replacing it.
 exchange_stream('198.51.100.46', '203.0.113.50', 41202, [(hello, None)], dport=443)
 exchange_stream('198.51.100.47', '149.104.111.71', 41203,
                 [(b'GET /x HTTP/1.1\r\nHost: 149.104.111.71\r\n\r\n', reply(404, b'missing'))])
+
+# CVE-2026-105519: a cookieless token, then a dot-dot segment right before the query. The first is the
+# public proof of concept's request form; the last three must stay silent.
+iis = '198.51.100.33'
+for index, (uri, status) in enumerate((
+        ('/(X(A))/classified.aspx.js/ssssss/..?\\..\\\\\\?rid=a1b2c3', 200),
+        ('/(x(a))/app/..?q=1', 404),
+        ('/%28X%28A%29%29/owa/..%3Fx', 500),
+        ('/(A(c2Vzc2lvbg))/app/x/%2e%2e?y=1', 302),
+        ('/(S(abcdefghijklmnopqrstuvwx))/default.aspx?x=1', 200),
+        ('/app/../default.aspx?x=1', 200),
+        ('/app/..?next=/(X(A))/', 302))):
+    exchange_stream('192.0.2.%d' % (100 + index), iis, 41300 + index, [(get(uri), reply(status, b'source'))])
 
 wrpcap(sys.argv[1], all_packets)

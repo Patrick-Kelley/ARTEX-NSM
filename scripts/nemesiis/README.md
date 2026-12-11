@@ -1,6 +1,6 @@
 # NemesIIS host check
 
-[Invoke-NemesIISCheck.ps1](Invoke-NemesIISCheck.ps1) checks a Windows host for evidence that CVE-2026-142748 (NemesIIS) was exploited, lists what the web server's identity could reach, and installs Microsoft's update only when no evidence of compromise is found.
+[Invoke-NemesIISCheck.ps1](Invoke-NemesIISCheck.ps1) checks a Windows host for evidence that CVE-2026-142748 (NemesIIS) or CVE-2026-105519 (IIS path equivalence) was exploited, lists what the web server's identity could reach, and installs Microsoft's updates only when no evidence of compromise is found.
 
 > **Patching does not fix a compromised host.** The update closes the vulnerability. It does not remove an attacker who is already in, and it does not un-steal credentials, keys or data. A compromised host must be isolated, its evidence preserved, its secrets rotated and the host rebuilt. When the script finds host evidence of compromise it refuses to patch and says so.
 
@@ -9,6 +9,8 @@
 Version 1.0.0 has been field-tested by Luc Sigouin of [Inhouse Support](https://inhouse-support.com/), who ran it unmodified across a managed fleet through NinjaOne: as SYSTEM under Windows PowerShell 5.1, on Windows Server 2012 R2, 2019 and 2022 with .NET Framework 4.7.2 and 4.8. On those servers it read every source it covers, found the installed .NET builds, reported Server 2012 R2 as not listed, as documented, and reported Sysmon as unavailable where it is not installed. With `-Patch` it installed the December 2026 .NET Framework cumulative update through Windows Update on Server 2019 and 2022; that update supersedes the packages named in the advisory, and the script's fallback found it.
 
 Version 1.2.0 adds evidence from wider public reporting, chiefly [Huntress](https://www.huntress.com/blog/nemesiis-exploitation-iis-aspnet) across thousands of servers and an [independent lab reproduction](https://gist.github.com/Blevene/0a1b2c762339ecca1bd0c0d13e7eba20): VB compiler starts matched to exploit requests, reads of the WinSxS page, persistence and post-exploitation tooling, attacker command lines, and configuration that opts out of part of the fix. None of 1.2.0 has run on Windows yet.
+
+Version 1.3.0 adds [CVE-2026-105519](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-105519), the IIS flaw Microsoft fixed out of band on 10 December 2026 and reports exploited. It compares the Windows build with that fix, recognising hotpatched hosts by their KB; finds requests that reached the flaw in IIS logs; counts IIS worker crashes in `iiscore.dll`; names the sites that meet Microsoft's precondition and any static machine key they hold; and with `-Patch` installs the Windows update as well as the .NET one. None of 1.3.0 has run on Windows yet.
 
 Version 1.1.0 fixes what that field run found. A patched host was told to patch. A host whose update was waiting for a restart was told to patch again. Under NinjaOne every verdict but one showed as a failure, and a long report could be cut off. IIS logs in the IIS or NCSA format could not be read properly. A `NO_EVIDENCE` result did not say when no IIS log had been examined. Windows Update errors were reported as bare codes. Version 1.1.0 itself has not yet run on Windows.
 
@@ -50,14 +52,15 @@ pwsh -File ./Invoke-NemesIISCheck.ps1 -Offline -IisLogPath ./LogFiles -AspNetTem
 
 | Source | What counts as evidence |
 |---|---|
-| IIS logs | A request whose path carries the injection prefix or reaches the WinSxS webadmin page, with the status the server returned and the time it took. Reads the W3C, IIS and NCSA log formats. When no log could be examined, the output says why: logging not installed, switched off, sent to ETW or binary files only, or no file written in the period. |
+| IIS logs | A request whose path carries the injection prefix or reaches the WinSxS webadmin page, with the status the server returned and the time it took. For CVE-2026-105519, a request logged with the query inside `cs-uri-stem` (`/?`): IIS never does that on its own, and an unpatched server does it for requests that reached the flaw, whatever the status. W3C and IIS formats only; an NCSA line holds the raw request and cannot show it. Reads the W3C, IIS and NCSA log formats. When no log could be examined, the output says why: logging not installed, switched off, sent to ETW or binary files only, or no file written in the period. |
 | Temporary ASP.NET Files | Compiled pages and compilation records that name the WinSxS webadmin page, carry the injection prefix, or contain the payload markers. What the injected code did is read from the same files. |
 | Windows Temp directory | A small file named like a command payload's output: `o_` and six characters, `.txt`, or `KB` and digits, `.tmp`. |
 | Process-creation events | Shells and reconnaissance tools started by the IIS worker process, from Security event 4688 or Sysmon event 1. Command lines that show attacker activity: the `NEMESIIS-RCE` marker, a `set /a` arithmetic canary, output redirected to a marker file, or a search for ASP.NET machine keys. The VB compiler, `vbc.exe`, started while serving a logged exploit request: the exploit page is compiled as VB.NET and a request the server rejects starts no compiler. Live hosts only. |
 | File-access events | Security event 4663: the IIS worker reading the WinSxS webadmin page, which IIS does not read in normal use, and whether a compile followed within ten seconds. Recorded only where file auditing is on; see below. Live hosts only. |
 | Web roots, Temp, Startup and scheduled tasks | Tooling left in reported intrusions: `_vti_<6 hex>.aspx` web shells, `C:\ProgramData\netsvc`, attacker tools in Windows Temp, `EdgeComponentStaging`, `MicrosoftEdgeUpdate.cmd` and `<8 hex>_svc.cmd` scripts, a `MicrosoftEdgeUpdateTask<4 hex>` scheduled task, and a Defender exclusion for the miner folder. Page files created in web roots during the period are listed for review without affecting the verdict. Offline, only web roots and Windows Temp. |
-| Configuration | Settings that opt out of the stricter path check in Microsoft's fix. See below. |
-| .NET Framework | Installed builds against Microsoft's fixed builds. Live hosts only. |
+| Application crash events | IIS worker (`w3wp.exe`) crashes with the fault in `iiscore.dll`. CyberOK reports that one CVE-2026-105519 request can cause this on an unpatched Exchange server; the crashing request is then missing from the W3C log and appears in the HTTPERR log. Other faults in that module look the same. Reported, not part of the verdict. Live hosts only. |
+| Configuration | Settings that opt out of the stricter path check in Microsoft's fix. See below. Sites that meet the CVE-2026-105519 precondition Microsoft names, Forms authentication with a rule that denies anonymous users, and any `web.config` in them holding a static `machineKey`, which is named without its value. |
+| .NET Framework and Windows | Installed .NET builds and the Windows build against Microsoft's fixed builds, the `iisutil.dll` version, and whether Exchange Server is installed. Live hosts only. |
 
 When the verdict is `SUSPECTED` or worse, the script lists what to treat as exposed: application pool accounts, configuration files that hold secrets, and certificates with private keys. It names them and never prints a secret.
 
@@ -68,8 +71,8 @@ By default the exit code is the verdict. Whether an update was installed is in t
 | Exit | Verdict | Meaning | `-Patch` |
 |---|---|---|---|
 | 0 | `NO_EVIDENCE` | Nothing found in what could be examined. Not proof of a clean host. | Installs |
-| 1 | `TARGETED` | Exploit requests logged; none known to have run. | Installs |
-| 2 | `SUSPECTED` | A marker file, a shell started by the worker process, a read of the WinSxS page, or an exploit request with no logged status. | Refuses unless `-Force` |
+| 1 | `TARGETED` | Exploit requests logged; none known to have run. Or CVE-2026-105519 requests reached the flaw and none was answered `2xx`. | Installs |
+| 2 | `SUSPECTED` | A marker file, a shell started by the worker process, a read of the WinSxS page, an exploit request with no logged status, or a CVE-2026-105519 request answered `2xx`, which may have returned a protected file such as `web.config`. | Refuses unless `-Force` |
 | 3 | `LIKELY_COMPROMISED` | The server answered `200` to an exploit request, or started the VB compiler while serving one, and no host artifact confirms that code ran. A compile can fail, and a site that answers `200` to any path explains a `200`. | Refuses unless `-Force` |
 | 4 | `COMPROMISED` | Compiled exploit pages, persistence or post-exploitation tooling, or attacker commands started by the IIS worker. | Always refuses |
 | 10 | none | The check could not complete. Not a clean result. | Does nothing |
@@ -131,17 +134,31 @@ The fix data is Microsoft's [Security Updates table](https://msrc.microsoft.com/
 | Windows 11 26H1 | 4.8.1 | KB5137297 |
 | Windows 11 26H2 | 3.5 and 4.8.1 | KB5137299 |
 
-A host is treated as fixed when its installed framework build is at or above Microsoft's fixed build, so a later cumulative update counts. Platforms the advisory omits, such as Windows Server 2012 R2, are reported as not listed. That is not a statement that they are unaffected. Microsoft states that .NET 5 and later and .NET Core are not affected.
+For CVE-2026-105519 the fix data is the [Security Updates table](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-105519), revision 1.0, as read on 2026-12-11. The fix is in the Windows cumulative update, which also carries the December 8 fixes for CVE-2026-145705 and the other IIS flaws.
+
+| Platform | Update | Fixed build | Hotpatch update | Hotpatch build |
+|---|---|---|---|---|
+| Windows Server 2016, Windows 10 1607 | KB5143581 | 14393.9784 | | |
+| Windows Server 2019, Windows 10 1809 | KB5143582 | 17763.9625 | | |
+| Windows Server 2022 | KB5143584 | 20348.6019 | | |
+| Windows Server 2025 | KB5143580 | 26100.34034 | KB5143588 | 26100.33922 |
+| Windows 10 21H2 and 22H2 | KB5143583 | 19044.7943, 19045.7943 | | |
+| Windows 11 24H2, 25H2 and 26H2 | KB5143579 | 26100, 26200, 26300 .10251 | KB5143587 | .10187 |
+| Windows 11 26H1 | KB5143578 | 28000.3782 | | |
+
+A hotpatched host carries the fix at a lower build than the standard update, and builds from the two lines interleave: a Server 2025 host on the December 8 standard update, 26100.34029, is above the hotpatch build but not fixed. Below the standard fixed build, the script therefore counts the fix as installed only when the hotpatch KB appears in the list of installed updates, and reports the state as unknown when that list cannot be read.
+
+A host is treated as fixed when its installed framework build and its Windows build are at or above Microsoft's fixed builds, so later cumulative updates count. Platforms the advisory omits, such as Windows Server 2012 R2, are reported as not listed. That is not a statement that they are unaffected. Microsoft states that .NET 5 and later and .NET Core are not affected.
 
 The script needs Windows PowerShell 4.0 or later, or PowerShell 7.
 
 ## Patching
 
-`-Patch` searches Windows Update, including WSUS when the host is configured for it, for the update named in the advisory, and falls back to a .NET Framework update offered in its place. If none is offered, approve the update in WSUS or download the package from the Microsoft Update Catalog and pass it with `-MsuPath`. Windows Update cannot install from a remote PowerShell session; run the script on the host.
+`-Patch` searches Windows Update, including WSUS when the host is configured for it, for the updates named in the advisories, and falls back to a later .NET Framework or Windows cumulative update offered in place of each. `-MsuPath` installs one package, so a host that needs both runs the check again after the restart. If none is offered, approve the update in WSUS or download the package from the Microsoft Update Catalog and pass it with `-MsuPath`. Windows Update cannot install from a remote PowerShell session; run the script on the host.
 
-The script never restarts the host. **Microsoft requires a restart for the fix to take effect**, and until then running applications still use the vulnerable code. A .NET update replaces its files at the restart, so a host checked between install and restart still reads as below the fixed build. When a restart is pending the script says to restart and check again, rather than to patch. Restart, then run the script again to confirm the fixed build.
+The script never restarts the host. **Microsoft requires a restart for the fix to take effect**, and until then running applications still use the vulnerable code. An update replaces its files at the restart, so a host checked between install and restart still reads as below the fixed build. When a restart is pending the script says to restart and check again, rather than to patch. Restart, then run the script again to confirm the fixed build.
 
-Also install the December 2026 Windows cumulative update for [CVE-2026-145705](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705), an HTTP.sys information disclosure that Microsoft says can expose a privileged process's heap memory and Huntress reports can leak ASP.NET machine keys. This script does not check it. If it was missing, or the host shows any sign of compromise, regenerate the machine keys, including auto-generated ones held in the registry, and invalidate existing sessions: stolen keys let an attacker forge ViewState and authentication cookies after the host is patched.
+The Windows build check also covers [CVE-2026-145705](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705), an HTTP.sys information disclosure that Microsoft says can expose a privileged process's heap memory and Huntress reports can leak ASP.NET machine keys, because the CVE-2026-105519 update is cumulative. If it was missing, if a CVE-2026-105519 request may have returned a `web.config`, or the host shows any sign of compromise, regenerate the machine keys, including auto-generated ones held in the registry, and invalidate existing sessions: stolen keys let an attacker forge ViewState and authentication cookies after the host is patched.
 
 When Windows Update fails, the output gives the error code and, for common ones, the likely cause. For example, `0x80072F8F` means a secure connection to the update server failed, usually because of the server's clock, TLS 1.2 support or root certificates.
 
@@ -172,6 +189,9 @@ A page compiles once. A repeat of a successful exploit request starts no compile
 - The five source addresses in the script are context from one incident on 2026-12-09. They are not proof and not a blocklist.
 - The persistence checks look for names reported in particular intrusions. An attacker can choose other names, so finding none says little; a rebuild is the only sure removal.
 - Event 4688 names the parent process on Windows Server 2016 and later only, and carries command lines only where that policy is on.
+- The CVE-2026-105519 log evidence rests on CyberOK's lab finding that an unpatched server logs these requests with `/?` in `cs-uri-stem`. It has not been reproduced here. A patched server logs them with a clean stem, so attempts against it show only in front of IIS: see the network detections. The script does not read the HTTPERR log.
+- A path that contains a percent-encoded `?` right after a slash is logged decoded and looks the same. Few applications do this.
+- Log lines that reached CVE-2026-105519, and worker crash dumps, can hold server memory. Handle them as sensitive.
 
 For network detections of the same activity, see the [incident mapping](../../COVERAGE.md#nemesiis-incident-december-2026).
 
@@ -181,6 +201,9 @@ For network detections of the same activity, see the [incident mapping](../../CO
 - [Independent reproduction, patch comparison and detection validation](https://gist.github.com/Blevene/0a1b2c762339ecca1bd0c0d13e7eba20): the fix opt-out, the cold-compile behaviour and the patched server's `400`.
 - [NemesIIS vendor watchlist](https://github.com/malwarejake/nemesiis-vendor-watchlist) (CC0): vendor products that ship on IIS with ASP.NET, for deciding which servers to check first.
 - [Public proof of concept](https://github.com/dinosn/CVE-2026-142748) (MIT): the `X-NemesIIS` response header and User-Agent recognised by the network detections.
+- Microsoft: [CVE-2026-105519](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-105519), the [customer guidance](https://www.microsoft.com/en-us/msrc/blog/2026/12/customer-guidance-for-the-out-of-band-iis-security-update-cve-2026-105519) and the [Azure WAF mitigation](https://techcommunity.microsoft.com/blog/azurenetworksecurityblog/addressing-cve-2026-105519-upgrade-guidance-and-azure-waf-mitigations/4581166): the precondition, fixed builds and request shape.
+- [CyberOK's CVE-2026-105519 analysis](https://github.com/cyberok-org/CVE-2026-105519): the fix in `iisutil.dll`, the `/?` stem on unpatched servers, the hotpatch build trap and the Exchange worker crash. Cited for its findings; its material is not licensed for reuse, and none of it is copied here.
+- [CVE-2026-105519 proof of concept](https://github.com/dinosn/CVE-2026-105519): the request form, and disclosure of `web.config` leading to ViewState code execution where a static machine key is set.
 
 ## Tests
 

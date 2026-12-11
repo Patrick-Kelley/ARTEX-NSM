@@ -19,7 +19,9 @@ export {
 		NemesIIS_Inspection_Limit,
 		NemesIIS_Likely_Execution,
 		NemesIIS_Response_Marker,
-		NemesIIS_Input_Header
+		NemesIIS_Input_Header,
+		## CVE-2026-105519: an ASP.NET cookieless token, then a dot-dot segment right before the query.
+		IIS_Path_Equivalence
 	};
 	const max_path_bytes: count = 32768 &redef;
 	const max_decode_passes: count = 4 &redef;
@@ -185,8 +187,9 @@ function nemesiis_emit(info: HTTP::Info, complete: bool)
 	local detail = nemesiis_detail(info);
 	for ( i in state$findings )
 		nemesiis_raise(info, state$findings[i]$note, state$findings[i]$kind,
-			fmt("HTTP request %d showed a NemesIIS/CVE-2026-142748 network marker: %s; %s",
-			    state$index, state$findings[i]$kind, outcome), detail);
+			fmt("HTTP request %d showed %s network marker: %s; %s", state$index,
+			    state$findings[i]$note == IIS_Path_Equivalence ? "an IIS CVE-2026-105519" : "a NemesIIS/CVE-2026-142748",
+			    state$findings[i]$kind, outcome), detail);
 
 	if ( state$exploit_path && info?$status_code && info$status_code == 200 )
 		nemesiis_raise(info, NemesIIS_Likely_Execution, "exploit path answered 200",
@@ -249,6 +252,37 @@ function has_cookieless_token_traversal(path: string): bool
 			return T;
 
 	return F;
+	}
+
+# CVE-2026-105519 is reached when IIS strips a cookieless token and the remaining path ends in a dot-dot
+# segment immediately before the query mark, literal or percent-encoded. ASP.NET strips tokens named by an
+# upper-case letter; a lower-case one matches Microsoft's case-folding WAF rule but is reported as a probe.
+function iis_path_equivalence(uri: string): string
+	{
+	local has_query = /\?/ in uri;
+	local path = split_string1(uri, /\?/)[0];
+	local token = /(\/|\\|%2[fF]|%5[cC])(\(|%28)([A-Z]|%4[1-9A-Fa-f]|%5[0-9Aa])(\(|%28)/;
+	local probe = /(\/|\\|%2[fF]|%5[cC])(\(|%28)([a-z]|%6[1-9A-Fa-f]|%7[0-9Aa])(\(|%28)/;
+	local kind = "";
+	local rest = "";
+	if ( token in path )
+		{
+		kind = "cookieless token then dot-dot segment before the query (CVE-2026-105519 request shape)";
+		rest = split_string1(path, token)[1];
+		}
+	else if ( probe in path )
+		{
+		kind = "lower-case cookieless token then dot-dot segment before the query (CVE-2026-105519 probe shape)";
+		rest = split_string1(path, probe)[1];
+		}
+	else
+		return "";
+
+	if ( has_query && /(\/|\\|%2[fF]|%5[cC])(\.|%2[eE])(\.|%2[eE])$/ in rest )
+		return kind;
+	if ( /(\/|\\|%2[fF]|%5[cC])(\.|%2[eE])(\.|%2[eE])%3[fF]/ in rest )
+		return kind;
+	return "";
 	}
 
 event http_request(c: connection, method: string, original_URI: string, unescaped_URI: string, version: string)
@@ -353,6 +387,9 @@ event http_request(c: connection, method: string, original_URI: string, unescape
 
 	if ( cookieless_traversal )
 		nemesiis_add(state, NemesIIS_Cookieless_Traversal, "cookieless token followed by traversal before query");
+	local equivalence = iis_path_equivalence(original_URI);
+	if ( equivalence != "" )
+		nemesiis_add(state, IIS_Path_Equivalence, equivalence);
 	if ( decode_limited )
 		nemesiis_add(state, NemesIIS_Inspection_Limit, "URI decoding depth exceeds configured inspection limit");
 

@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
-Checks a Windows host for evidence of exploitation of CVE-2026-142748 (NemesIIS), reports what an
-attacker could have reached, and installs Microsoft's fix only when no evidence of compromise is found.
+Checks a Windows host for evidence of exploitation of CVE-2026-142748 (NemesIIS) and CVE-2026-105519 (IIS
+path equivalence), reports what an attacker could have reached, and installs Microsoft's fixes only when no
+evidence of compromise is found.
 
 .DESCRIPTION
 PATCHING DOES NOT FIX A COMPROMISED HOST. The update closes the vulnerability. It does not remove an
@@ -9,19 +10,25 @@ attacker who already got in, and it does not un-steal credentials, keys or data.
 evidence of compromise it refuses to patch and tells you to isolate, preserve, rotate and rebuild.
 
 The script is read-only unless -Patch is given. It examines:
-  - IIS logs in the W3C, IIS or NCSA format, for requests on a NemesIIS exploit path and the status returned
+  - IIS logs in the W3C, IIS or NCSA format, for requests on a NemesIIS exploit path and the status returned,
+    and (W3C and IIS formats) for requests that reached CVE-2026-105519, which an unpatched server logs with
+    the query inside cs-uri-stem
   - Temporary ASP.NET Files, for pages compiled through the exploit and what the injected code did
   - the Windows Temp directory, for the marker files left by command payloads
   - process-creation events, for programs and VB compilers started by the IIS worker process, and
     file-access event 4663 for the IIS worker reading the WinSxS webadmin page (live hosts only)
+  - Application crash events, for IIS worker crashes in iiscore.dll (live hosts only)
   - web roots, Temp, Startup and scheduled-task folders for tooling reported in NemesIIS intrusions
-  - configuration that opts out of part of Microsoft's fix
-  - the installed .NET Framework builds against Microsoft's fixed builds (live hosts only)
+  - configuration that opts out of part of Microsoft's fix, and sites that meet the CVE-2026-105519
+    precondition (Forms authentication with a rule that denies anonymous users)
+  - the installed .NET Framework builds and the Windows build against Microsoft's fixed builds (live hosts only)
 
 Verdicts and exit codes:
   0  NO_EVIDENCE         nothing found in what could be examined. This is not proof of a clean host.
-  1  TARGETED            exploit requests were logged and none is known to have run
-  2  SUSPECTED           weaker signs of compromise; investigate before trusting the host
+  1  TARGETED            exploit requests were logged and none is known to have run, or requests reached
+                         CVE-2026-105519 and none is known to have returned a protected file
+  2  SUSPECTED           weaker signs of compromise, including a CVE-2026-105519 request answered 2xx, which
+                         may have returned a protected file; investigate before trusting the host
   3  LIKELY_COMPROMISED  the server answered 200 to an exploit request, or started the VB compiler while
                          serving one, with no artifact on the host to confirm that code ran. Treat as
                          compromised until each is explained.
@@ -47,7 +54,8 @@ How far back to look. Default 30.
 Look back to this time instead of -Days.
 
 .PARAMETER Patch
-Install Microsoft's fix if, and only if, no evidence of compromise was found. Uses Windows Update
+Install Microsoft's fixes, the .NET Framework update for CVE-2026-142748 and the Windows cumulative update for
+CVE-2026-105519, if, and only if, no evidence of compromise was found. Uses Windows Update
 (including WSUS if the host is configured for it) unless -MsuPath is given. Prompts before installing.
 The host is not restarted; Microsoft requires a restart for the fix to take effect.
 
@@ -114,6 +122,9 @@ Assess evidence collected from another host.
 
 .LINK
 https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748
+
+.LINK
+https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-105519
 #>
 #Requires -Version 4.0
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
@@ -139,7 +150,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$script:NemesIISVersion = '1.2.0'
+$script:NemesIISVersion = '1.3.0'
 $script:NemesIISCve = 'CVE-2026-142748'
 $script:NemesIISAdvisory = 'https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748'
 # Microsoft's Security Updates table for this CVE, revision 2 of 2026-12-09, read on 2026-12-10.
@@ -170,6 +181,27 @@ $script:NemesIISFixTable = @(
     @{ Platform = 'Windows Server 2022'; V4 = @('4.8.1'); Kb = '5137284'; V2Fixed = '2.0.50727.9192'; V4Fixed = '4.8.9366.0' },
     @{ Platform = 'Windows Server 2022'; V4 = @('4.8'); Kb = '5137287'; V2Fixed = '2.0.50727.9192'; V4Fixed = '4.8.4813.0' },
     @{ Platform = 'Windows Server 2025'; V4 = @('4.8.1'); Kb = '5137282'; V2Fixed = '2.0.50727.9192'; V4Fixed = '4.8.9366.0' }
+)
+# CVE-2026-105519 is fixed in Windows itself (iisutil.dll), by the out-of-band cumulative update of
+# 2026-12-10. Security Updates table revision 1.0, read on 2026-12-11. Because the update is cumulative, a
+# host at these builds also has the December 8 fixes for CVE-2026-145705 and the other IIS vulnerabilities.
+$script:NemesIISWindowsCve = 'CVE-2026-105519'
+$script:NemesIISWindowsAdvisory = 'https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-105519'
+$script:NemesIISWindowsFixDate = '2026-12-11'
+# A hotpatched host carries the fix at a lower build than the standard update, so it is recognised by its KB.
+$script:NemesIISWindowsFixTable = @(
+    @{ Platform = 'Windows 10 version 1607'; Kb = '5143581'; Fixed = '10.0.14393.9784'; HotpatchKb = ''; HotpatchFixed = '' },
+    @{ Platform = 'Windows 10 version 1809'; Kb = '5143582'; Fixed = '10.0.17763.9625'; HotpatchKb = ''; HotpatchFixed = '' },
+    @{ Platform = 'Windows 10 version 21H2'; Kb = '5143583'; Fixed = '10.0.19044.7943'; HotpatchKb = ''; HotpatchFixed = '' },
+    @{ Platform = 'Windows 10 version 22H2'; Kb = '5143583'; Fixed = '10.0.19045.7943'; HotpatchKb = ''; HotpatchFixed = '' },
+    @{ Platform = 'Windows 11 version 24H2'; Kb = '5143579'; Fixed = '10.0.26100.10251'; HotpatchKb = '5143587'; HotpatchFixed = '10.0.26100.10187' },
+    @{ Platform = 'Windows 11 version 25H2'; Kb = '5143579'; Fixed = '10.0.26200.10251'; HotpatchKb = '5143587'; HotpatchFixed = '10.0.26200.10187' },
+    @{ Platform = 'Windows 11 version 26H1'; Kb = '5143578'; Fixed = '10.0.28000.3782'; HotpatchKb = ''; HotpatchFixed = '' },
+    @{ Platform = 'Windows 11 version 26H2'; Kb = '5143579'; Fixed = '10.0.26300.10251'; HotpatchKb = '5143587'; HotpatchFixed = '10.0.26300.10187' },
+    @{ Platform = 'Windows Server 2016'; Kb = '5143581'; Fixed = '10.0.14393.9784'; HotpatchKb = ''; HotpatchFixed = '' },
+    @{ Platform = 'Windows Server 2019'; Kb = '5143582'; Fixed = '10.0.17763.9625'; HotpatchKb = ''; HotpatchFixed = '' },
+    @{ Platform = 'Windows Server 2022'; Kb = '5143584'; Fixed = '10.0.20348.6019'; HotpatchKb = ''; HotpatchFixed = '' },
+    @{ Platform = 'Windows Server 2025'; Kb = '5143580'; Fixed = '10.0.26100.34034'; HotpatchKb = '5143588'; HotpatchFixed = '10.0.26100.33922' }
 )
 # The default User-Agent of the public proof of concept (dinosn/CVE-2026-142748, MIT).
 $script:NemesIISPocAgent = 'nemesiis-cve-2026-142748-poc'
@@ -264,10 +296,13 @@ function Find-NemesIISLogEvidence {
     param([string[]]$File, [datetime]$SinceUtc, [int]$MaxDetail = 500)
     $known = @($script:NemesIISKnownSource.Keys | ForEach-Object { [regex]::Escape($_) }) -join '|'
     $options = [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, Compiled'
-    $prefilter = New-Object System.Text.RegularExpressions.Regex((',1\)|winsxs|aspnet_webadmin|' + $known), $options)
+    $prefilter = New-Object System.Text.RegularExpressions.Regex((',1\)|winsxs|aspnet_webadmin|/\?|' + $known), $options)
     $sinceText = $SinceUtc.ToString('yyyy-MM-dd HH:mm:ss')
     $hits = New-Object System.Collections.Generic.List[object]
     $byStatus = @{}
+    $bypassHits = New-Object System.Collections.Generic.List[object]
+    $bypassByStatus = @{}
+    $bypassTotal = 0
     $sources = @{}
     $unreadable = New-Object System.Collections.Generic.List[string]
     $lines = 0
@@ -348,6 +383,28 @@ function Find-NemesIISLogEvidence {
                     $sources[$matched].Status[$status] = 1 + [int]$sources[$matched].Status[$status]
                 }
 
+                # IIS never puts the query in cs-uri-stem. Unpatched, it does so for a request that reached
+                # CVE-2026-105519. NCSA lines carry the raw request line, which cannot show this.
+                if ($format -ne 'NCSA' -and $field.ContainsKey('cs-uri-stem') -and $field['cs-uri-stem'].Contains('/?')) {
+                    $bypassTotal++
+                    $key = $status
+                    if ($key -eq '') { $key = 'unknown' }
+                    $bypassByStatus[$key] = 1 + [int]$bypassByStatus[$key]
+                    if ($bypassHits.Count -lt $MaxDetail) {
+                        $method = ''
+                        if ($field.ContainsKey('cs-method')) { $method = $field['cs-method'] }
+                        $bypassHits.Add([pscustomobject]@{
+                                TimeUtc   = $stamp
+                                Client    = ConvertTo-NemesIISSafeText -Text $client -Max 64
+                                Forwarded = ConvertTo-NemesIISSafeText -Text $forwarded -Max 128
+                                Method    = ConvertTo-NemesIISSafeText -Text $method -Max 16
+                                Status    = $status
+                                Path      = ConvertTo-NemesIISSafeText -Text $field['cs-uri-stem'] -Max 200
+                                File      = $path
+                            })
+                    }
+                }
+
                 # Without a field header the whole line is the only thing that can be tested.
                 $reason = ''
                 $shown = $line
@@ -395,6 +452,9 @@ function Find-NemesIISLogEvidence {
         Hits          = $hits.ToArray()
         Total         = $total
         ByStatus      = $byStatus
+        BypassHits    = $bypassHits.ToArray()
+        BypassTotal   = $bypassTotal
+        BypassByStatus = $bypassByStatus
         KnownSources  = $sources
         FilesExamined = $examined
         Lines         = $lines
@@ -800,6 +860,62 @@ function Find-NemesIISSecretFile {
     return $found.ToArray()
 }
 
+function Find-NemesIISFormsExposure {
+    # Sites that meet the precondition Microsoft names for CVE-2026-105519: Forms authentication with a
+    # configuration rule that denies anonymous users. A static machineKey is noted because a disclosed
+    # web.config that holds one is enough to forge ViewState. Key values are never read into the report.
+    param([object[]]$Site, [int]$Depth = 3, [int]$MaxDirectories = 2000)
+    $found = New-Object System.Collections.Generic.List[object]
+    foreach ($entry in @($Site)) {
+        $forms = $false
+        $denies = 0
+        $staticKey = New-Object System.Collections.Generic.List[string]
+        $queue = New-Object System.Collections.Generic.Queue[object]
+        foreach ($directory in @($entry.PhysicalPaths)) { if ($directory -and (Test-Path -LiteralPath $directory -PathType Container)) { $queue.Enqueue(@($directory, 0)) } }
+        $visited = 0
+        while ($queue.Count -gt 0 -and $visited -lt $MaxDirectories) {
+            $item = $queue.Dequeue()
+            $visited++
+            $config = Join-Path -Path $item[0] -ChildPath 'web.config'
+            if (Test-Path -LiteralPath $config -PathType Leaf) {
+                try {
+                    $text = [System.IO.File]::ReadAllText($config)
+                    if ($text -match '(?i)<authentication[^>]*\bmode\s*=\s*"Forms"') { $forms = $true }
+                    $denies += ([regex]::Matches($text, '(?i)<deny\b[^>]*\busers\s*=\s*"[^"]*\?')).Count
+                    if ($text -match '(?i)<machineKey\b[^>]*\bvalidationKey\s*=\s*"(?!AutoGenerate)[^"]+"') { $staticKey.Add($config) }
+                } catch {
+                    continue
+                }
+            }
+            if ($item[1] -lt $Depth) {
+                foreach ($child in @(Get-ChildItem -LiteralPath $item[0] -Directory -Force -ErrorAction SilentlyContinue)) { $queue.Enqueue(@($child.FullName, ($item[1] + 1))) }
+            }
+        }
+        if ($forms -and $denies -gt 0) {
+            $found.Add([pscustomobject]@{ Site = $entry.Name; DenyRules = $denies; StaticMachineKey = $staticKey.ToArray() })
+        }
+    }
+    return $found.ToArray()
+}
+
+function Find-NemesIISWorkerCrash {
+    # IIS worker crashes with the fault in iiscore.dll. On an unpatched Exchange front end one request to
+    # CVE-2026-105519 can cause this; any other crash in that module looks the same.
+    param([datetime]$SinceUtc)
+    $times = New-Object System.Collections.Generic.List[string]
+    $events = @()
+    try {
+        $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000; StartTime = $SinceUtc.ToLocalTime() } -ErrorAction Stop)
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
+    }
+    foreach ($record in $events) {
+        $values = @($record.Properties | ForEach-Object { [string]$_.Value })
+        if ($values.Count -gt 3 -and $values[0] -ieq 'w3wp.exe' -and $values[3] -ieq 'iiscore.dll') { $times.Add($record.TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')) }
+    }
+    return [pscustomobject]@{ Times = @($times.ToArray() | Sort-Object); Read = $events.Count }
+}
+
 function Resolve-NemesIISPlatform {
     # Maps registry facts to the platform names Microsoft uses in the advisory.
     param([string]$InstallationType, [int]$Build, [string]$DisplayVersion)
@@ -835,10 +951,46 @@ function Resolve-NemesIISFrameworkFamily {
     return ''
 }
 
+function Get-NemesIISWindowsCheck {
+    # Compares the Windows build with the fix for CVE-2026-105519. InstalledKb is $null when the list of
+    # installed updates could not be read. Returns $null for a platform the table does not list.
+    param([string]$Platform, [string]$OsBuild, [string[]]$InstalledKb)
+    $row = @($script:NemesIISWindowsFixTable | Where-Object { $_.Platform -eq $Platform }) | Select-Object -First 1
+    if ($null -eq $row) { return $null }
+    $check = [ordered]@{ Component = ('Windows ({0})' -f $script:NemesIISWindowsCve); Installed = $OsBuild; Fixed = $row.Fixed; Kb = $row.Kb; Outcome = 'unknown'; Note = '' }
+    if ($OsBuild -eq '') { return [pscustomobject]$check }
+    if ([version]$OsBuild -ge [version]$row.Fixed) {
+        $check.Outcome = 'at or above the fixed build'
+    } elseif ($row.HotpatchKb -ne '' -and [version]$OsBuild -ge [version]$row.HotpatchFixed) {
+        # Builds from the hotpatch line and the standard line interleave, so only the KB tells them apart.
+        if ($null -ne $InstalledKb -and @($InstalledKb | Where-Object { $_ -eq ('KB' + $row.HotpatchKb) }).Count -gt 0) {
+            $check.Outcome = 'at or above the fixed build'
+            $check.Fixed = $row.HotpatchFixed
+            $check.Kb = $row.HotpatchKb
+            $check.Note = 'hotpatch'
+        } elseif ($null -eq $InstalledKb) {
+            $check.Note = ('The installed updates could not be listed, so whether hotpatch KB{0} is installed is unknown.' -f $row.HotpatchKb)
+        } else {
+            $check.Outcome = 'below the fixed build'
+        }
+    } else {
+        $check.Outcome = 'below the fixed build'
+    }
+    return [pscustomobject]$check
+}
+
 function Get-NemesIISPatchState {
     # Compares installed builds with Microsoft's fixed builds. Builds are strings; an empty string is unknown.
-    param([string]$Platform, [string]$Family, [bool]$HasFramework35, [string]$InstalledV4, [string]$InstalledV2)
+    # The Windows build is compared only when OsBuild is given, as it is on a live host.
+    param([string]$Platform, [string]$Family, [bool]$HasFramework35, [string]$InstalledV4, [string]$InstalledV2,
+        [string]$OsBuild, [string[]]$InstalledKb)
     $result = [ordered]@{ State = 'Unknown'; Detail = ''; RequiredKb = @(); Checks = @() }
+    $windows = $null
+    if ($PSBoundParameters.ContainsKey('OsBuild')) {
+        $kbs = $null
+        if ($PSBoundParameters.ContainsKey('InstalledKb')) { $kbs = $InstalledKb }
+        $windows = Get-NemesIISWindowsCheck -Platform $Platform -OsBuild $OsBuild -InstalledKb $kbs
+    }
     $rows = @($script:NemesIISFixTable | Where-Object { $_.Platform -eq $Platform })
     if ($Platform -eq '' -or $rows.Count -eq 0) {
         $result.State = 'NotListed'
@@ -856,7 +1008,8 @@ function Get-NemesIISPatchState {
         if ($null -eq $row2) { $row2 = @($rows | Where-Object { $_.V2Fixed -ne '' }) | Select-Object -First 1 }
         if ($null -ne $row2) { $checks.Add([pscustomobject]@{ Component = '.NET Framework 3.5'; Installed = $InstalledV2; Fixed = $row2.V2Fixed; Kb = $row2.Kb }) }
     }
-    if ($checks.Count -eq 0) {
+    $frameworkListed = ($checks.Count -gt 0)
+    if (-not $frameworkListed -and $null -eq $windows) {
         $result.State = 'NoMatchingRow'
         $result.Detail = 'The advisory lists this platform but not with the .NET Framework version installed here.'
         return [pscustomobject]$result
@@ -875,27 +1028,39 @@ function Get-NemesIISPatchState {
             $outcome = 'below the fixed build'
             if (-not $needed.Contains($check.Kb)) { $needed.Add($check.Kb) }
         }
-        $evaluated.Add([pscustomobject]@{ Component = $check.Component; Installed = $check.Installed; Fixed = $check.Fixed; Kb = $check.Kb; Outcome = $outcome })
+        $evaluated.Add([pscustomobject]@{ Component = $check.Component; Installed = $check.Installed; Fixed = $check.Fixed; Kb = $check.Kb; Outcome = $outcome; Note = '' })
+    }
+    if ($null -ne $windows) {
+        $evaluated.Add($windows)
+        if ($windows.Outcome -eq 'below the fixed build') { $needed.Add($windows.Kb) }
+        elseif ($windows.Outcome -eq 'unknown') { $unknown = $true }
     }
     $result.Checks = $evaluated.ToArray()
     $result.RequiredKb = $needed.ToArray()
     if ($needed.Count -gt 0) { $result.State = 'Vulnerable' }
-    elseif ($unknown) { $result.State = 'Unknown'; $result.Detail = 'An installed build could not be read.' }
+    elseif (-not $frameworkListed) { $result.State = 'NoMatchingRow'; $result.Detail = 'The Windows build has the fix, but the advisory does not list this platform with the .NET Framework version installed here.' }
+    elseif ($unknown) {
+        $result.State = 'Unknown'
+        $result.Detail = 'An installed build could not be read.'
+        if ($null -ne $windows -and $windows.Note -ne '' -and $windows.Note -ne 'hotpatch') { $result.Detail = $windows.Note }
+    }
     else { $result.State = 'Patched' }
     return [pscustomobject]$result
 }
 
 function Get-NemesIISVerdict {
     param([int]$Executed, [int]$Compiled, [int]$MarkerFiles, [int]$ShellChildren, [int]$UnknownOutcome, [int]$Attempts,
-        [int]$CompiledRequests = 0, [int]$CarrierReads = 0, [int]$Persistence = 0, [int]$CommandFindings = 0)
+        [int]$CompiledRequests = 0, [int]$CarrierReads = 0, [int]$Persistence = 0, [int]$CommandFindings = 0,
+        [int]$BypassServed = 0, [int]$BypassReached = 0)
     # Neither a logged 200 nor a compile proves that code ran: a site can answer 200 to any path, and a
     # compile can fail. Host artifacts and attacker commands settle it.
+    # BypassServed counts CVE-2026-105519 requests answered 2xx, which may have returned a protected file.
     if ($Compiled -gt 0 -or $Persistence -gt 0 -or $CommandFindings -gt 0) { return 'COMPROMISED' }
     $ran = $Executed + $CompiledRequests
     if ($ran -gt 0 -and ($MarkerFiles -gt 0 -or $ShellChildren -gt 0)) { return 'COMPROMISED' }
     if ($ran -gt 0) { return 'LIKELY_COMPROMISED' }
-    if ($MarkerFiles -gt 0 -or $ShellChildren -gt 0 -or $UnknownOutcome -gt 0 -or $CarrierReads -gt 0) { return 'SUSPECTED' }
-    if ($Attempts -gt 0) { return 'TARGETED' }
+    if ($MarkerFiles -gt 0 -or $ShellChildren -gt 0 -or $UnknownOutcome -gt 0 -or $CarrierReads -gt 0 -or $BypassServed -gt 0) { return 'SUSPECTED' }
+    if ($Attempts -gt 0 -or $BypassReached -gt 0) { return 'TARGETED' }
     return 'NO_EVIDENCE'
 }
 
@@ -919,7 +1084,7 @@ function Get-NemesIISPatchAdvice {
     if ($null -eq $HostState) { return 'unknown' }
     $state = $HostState.Patch.State
     if ($state -eq 'Vulnerable') {
-        # A .NET update replaces its files at restart, so an installed update still reads as below the fix until then.
+        # An update replaces its files at restart, so an installed update still reads as below the fix until then.
         if ($HostState.PendingReboot) { return 'restart-check' }
         return 'install'
     }
@@ -951,6 +1116,10 @@ function Format-NemesIISSummary {
     $parts.Add('RESULT: ' + $Report.Verdict)
     $statuses = @($Report.LogRequestsByStatus.Keys | Sort-Object | ForEach-Object { '{0} x {1}' -f $Report.LogRequestsByStatus[$_], $_ }) -join ', '
     if ($statuses) { $parts.Add(('exploit requests: {0} ({1})' -f $Report.LogRequestTotal, $statuses)) } else { $parts.Add('exploit requests: 0') }
+    if ([int]$Report.BypassRequestTotal -gt 0) {
+        $bypass = @($Report.BypassRequestsByStatus.Keys | Sort-Object | ForEach-Object { '{0} x {1}' -f $Report.BypassRequestsByStatus[$_], $_ }) -join ', '
+        $parts.Add(('{0} requests: {1} ({2})' -f $script:NemesIISWindowsCve, $Report.BypassRequestTotal, $bypass))
+    }
     $parts.Add(('compiled pages: {0}' -f @($Report.CompiledArtifacts).Count))
     $parts.Add(('marker files: {0}' -f @($Report.MarkerFiles).Count))
     if (@($Report.CompiledRequests).Count + [int]$Report.CarrierCompiles -gt 0) { $parts.Add(('compiled exploit requests: {0}' -f (@($Report.CompiledRequests).Count + [int]$Report.CarrierCompiles))) }
@@ -1020,7 +1189,21 @@ function Get-NemesIISHostState {
     $installed4 = Get-NemesIISFrameworkBuild -Version 'v4.0.30319' -Major 4
     $installed2 = ''
     if ($has35) { $installed2 = Get-NemesIISFrameworkBuild -Version 'v2.0.50727' -Major 2 }
-    $patch = Get-NemesIISPatchState -Platform $platform -Family $family -HasFramework35 $has35 -InstalledV4 $installed4 -InstalledV2 $installed2
+    $ubr = Get-NemesIISRegistryValue -Path $current -Name 'UBR'
+    $osBuild = ''
+    if ($build -gt 0 -and $null -ne $ubr) { $osBuild = '10.0.{0}.{1}' -f $build, [int]$ubr }
+    $installedKb = $null
+    if (@($script:NemesIISWindowsFixTable | Where-Object { $_.Platform -eq $platform -and $_.HotpatchKb -ne '' }).Count -gt 0) {
+        try { $installedKb = @(Get-HotFix -ErrorAction Stop | ForEach-Object { [string]$_.HotFixID }) } catch { $installedKb = $null }
+    }
+    $patch = Get-NemesIISPatchState -Platform $platform -Family $family -HasFramework35 $has35 -InstalledV4 $installed4 -InstalledV2 $installed2 -OsBuild $osBuild -InstalledKb $installedKb
+    $iisUtil = ''
+    $iisUtilPath = Join-Path -Path $env:windir -ChildPath 'System32\inetsrv\iisutil.dll'
+    if (Test-Path -LiteralPath $iisUtilPath -PathType Leaf) {
+        $info = (Get-Item -LiteralPath $iisUtilPath).VersionInfo
+        $iisUtil = '{0}.{1}.{2}.{3}' -f $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart
+    }
+    $exchange = Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\ExchangeServer\v15\Setup'
 
     $pending = (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
         (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
@@ -1038,6 +1221,9 @@ function Get-NemesIISHostState {
         Framework35     = $has35
         InstalledV4     = $installed4
         InstalledV2     = $installed2
+        OsBuild         = $osBuild
+        IisUtilVersion  = $iisUtil
+        ExchangeInstalled = $exchange
         Patch           = $patch
         PendingReboot   = $pending
         IisInstalled    = ($null -ne (Get-Service -Name 'W3SVC' -ErrorAction SilentlyContinue))
@@ -1131,9 +1317,34 @@ function Get-NemesIISUpdateErrorHint {
     return ''
 }
 
+function Select-NemesIISOfferedUpdate {
+    # Picks the offered updates to install: those named in the advisories, or else a later cumulative
+    # update that replaces them. WindowsKb names the required KBs that are Windows updates, not .NET ones.
+    param([object[]]$Offered, [string[]]$Kb, [string[]]$WindowsKb = @())
+    $chosen = New-Object System.Collections.Generic.List[object]
+    $reasons = New-Object System.Collections.Generic.List[string]
+    $frameworkKb = @($Kb | Where-Object { $WindowsKb -notcontains $_ })
+    $named = @($Offered | Where-Object { $update = $_; @(@($update.KBArticleIDs) | Where-Object { $Kb -contains $_ }).Count -gt 0 })
+    foreach ($update in $named) { $chosen.Add($update) }
+    if ($named.Count -gt 0) { $reasons.Add('named in the advisory') }
+    $hasFramework = @($named | Where-Object { @(@($_.KBArticleIDs) | Where-Object { $frameworkKb -contains $_ }).Count -gt 0 }).Count -gt 0
+    $hasWindows = @($named | Where-Object { @(@($_.KBArticleIDs) | Where-Object { $WindowsKb -contains $_ }).Count -gt 0 }).Count -gt 0
+    if ($frameworkKb.Count -gt 0 -and -not $hasFramework) {
+        $later = @($Offered | Where-Object { $_.Title -match '\.NET Framework' })
+        foreach ($update in $later) { $chosen.Add($update) }
+        if ($later.Count -gt 0) { $reasons.Add('a .NET Framework update offered in place of the packages named in the advisory') }
+    }
+    if (@($WindowsKb).Count -gt 0 -and -not $hasWindows) {
+        $later = @($Offered | Where-Object { $_.Title -match 'Cumulative Update' -and $_.Title -notmatch '\.NET' })
+        foreach ($update in $later) { $chosen.Add($update) }
+        if ($later.Count -gt 0) { $reasons.Add('a Windows cumulative update offered in place of the one named in the advisory') }
+    }
+    return [pscustomobject]@{ Updates = $chosen.ToArray(); Basis = ($reasons.ToArray() -join '; ') }
+}
+
 function Install-NemesIISUpdate {
     [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
-    param([string[]]$Kb, [string]$MsuPath, [bool]$RestartPending)
+    param([string[]]$Kb, [string]$MsuPath, [bool]$RestartPending, [string[]]$WindowsKb = @())
     $outcome = [ordered]@{ Attempted = $false; Succeeded = $false; RebootRequired = $false; Detail = ''; Installed = @() }
 
     if ($MsuPath) {
@@ -1146,24 +1357,17 @@ function Install-NemesIISUpdate {
         elseif ($code -eq 2359302) { $outcome.Succeeded = $true; $outcome.Detail = 'The package was already installed.' }
         elseif ($code -eq -2145124329) { $outcome.Detail = 'The package does not apply to this host.' }
         else { $outcome.Detail = 'The installer returned exit code ' + $code + '.' }
+        if ($outcome.Succeeded -and @($Kb).Count -gt 1) { $outcome.Detail += (' This host needed KB{0}; -MsuPath installs one package, so run this check again after the restart.' -f ($Kb -join ', KB')) }
         $outcome.Installed = @($MsuPath)
         return [pscustomobject]$outcome
     }
 
     $session = New-Object -ComObject Microsoft.Update.Session
     $offered = $session.CreateUpdateSearcher().Search("IsInstalled=0 and Type='Software' and IsHidden=0")
+    $choice = Select-NemesIISOfferedUpdate -Offered @($offered.Updates) -Kb $Kb -WindowsKb $WindowsKb
     $wanted = New-Object -ComObject Microsoft.Update.UpdateColl
-    foreach ($update in $offered.Updates) {
-        if (@(@($update.KBArticleIDs) | Where-Object { $Kb -contains $_ }).Count -gt 0) { [void]$wanted.Add($update) }
-    }
-    $basis = 'named in the advisory'
-    if ($wanted.Count -eq 0) {
-        # A later cumulative .NET Framework update replaces the packages named in the advisory.
-        $basis = 'a .NET Framework update offered in place of the packages named in the advisory'
-        foreach ($update in $offered.Updates) {
-            if ($update.Title -match '\.NET Framework') { [void]$wanted.Add($update) }
-        }
-    }
+    foreach ($update in $choice.Updates) { [void]$wanted.Add($update) }
+    $basis = $choice.Basis
     if ($wanted.Count -eq 0) {
         $outcome.Detail = 'Windows Update offers no matching update. If this host uses WSUS, approve KB' + ($Kb -join ', KB') + ', or download the package from the Microsoft Update Catalog and pass it with -MsuPath.'
         if ($RestartPending) { $outcome.Detail = 'Windows Update offers no matching update, and a restart is pending: the update may already be installed. Restart, then run this check again. If the build is still low, approve KB' + ($Kb -join ', KB') + ' in WSUS or pass the package with -MsuPath.' }
@@ -1421,8 +1625,20 @@ function Invoke-NemesIISAssessment {
     # What the web server could reach
     $secrets = @()
     $certificates = @()
+    $formsExposure = @()
     if ($null -ne $configuration) {
         $secrets = @(Find-NemesIISSecretFile -Root @($configuration.Sites | ForEach-Object { $_.PhysicalPaths }))
+        $formsExposure = @(Find-NemesIISFormsExposure -Site $configuration.Sites)
+    }
+    $workerCrashes = @()
+    if ($Live) {
+        try {
+            $crash = Find-NemesIISWorkerCrash -SinceUtc $SinceUtc
+            $workerCrashes = @($crash.Times)
+            & $note 'Application crash events' 'examined' ('Application Error events read: {0}; IIS worker crashes in iiscore.dll: {1}.' -f $crash.Read, $workerCrashes.Count)
+        } catch {
+            & $note 'Application crash events' 'error' $_.Exception.Message
+        }
     }
     if ($Live) {
         try {
@@ -1448,15 +1664,19 @@ function Invoke-NemesIISAssessment {
     }
 
     $shells = @($processes | Where-Object { $_.Shell })
+    $bypassServed = 0
+    foreach ($key in @($logs.BypassByStatus.Keys)) { if ($key -match '^2\d\d$') { $bypassServed += [int]$logs.BypassByStatus[$key] } }
     $verdict = Get-NemesIISVerdict -Executed ([int]$logs.ByStatus['200']) -Compiled $compiled.Artifacts.Count -MarkerFiles $markers.Count `
         -ShellChildren $shells.Count -UnknownOutcome ([int]$logs.ByStatus['unknown']) -Attempts $logs.Total `
         -CompiledRequests ($compiledRequests.Count + $carrierCompiles.Count) -CarrierReads $carrierReads.Count `
-        -Persistence @($persistence.Artifacts).Count -CommandFindings $commandFindings.Count
+        -Persistence @($persistence.Artifacts).Count -CommandFindings $commandFindings.Count `
+        -BypassServed $bypassServed -BypassReached $logs.BypassTotal
     $incomplete = @($coverage | Where-Object { $_.Status -ne 'examined' }).Count -gt 0
 
     return [pscustomobject]@{
         Tool                      = 'Invoke-NemesIISCheck ' + $script:NemesIISVersion
         Cve                       = $script:NemesIISCve
+        WindowsCve                = $script:NemesIISWindowsCve
         GeneratedUtc              = [datetime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss')
         Computer                  = [System.Environment]::MachineName
         Mode                      = $(if ($Live) { 'live' } else { 'offline' })
@@ -1471,6 +1691,11 @@ function Invoke-NemesIISAssessment {
         LogRequestTotal           = $logs.Total
         LogRequestsByStatus       = $logs.ByStatus
         KnownSources              = $logs.KnownSources
+        BypassRequests            = $logs.BypassHits
+        BypassRequestTotal        = $logs.BypassTotal
+        BypassRequestsByStatus    = $logs.BypassByStatus
+        FormsExposure             = $formsExposure
+        WorkerCrashes             = $workerCrashes
         CompiledArtifacts         = $compiled.Artifacts
         MarkerFiles               = $markers
         StartedPrograms           = $processes
@@ -1505,7 +1730,7 @@ function Write-NemesIISReport {
     if ($Brief) { $limit = 3 }
     $advice = Get-NemesIISPatchAdvice -HostState $Report.HostState
     Write-NemesIISLine -Text (Format-NemesIISSummary -Report $Report)
-    Write-NemesIISLine -Text ('{0}  {1}  host {2}  {3} mode  looking back to {4} UTC' -f $Report.Tool, $Report.Cve, $Report.Computer, $Report.Mode, $Report.SinceUtc)
+    Write-NemesIISLine -Text ('{0}  {1} and {2}  host {3}  {4} mode  looking back to {5} UTC' -f $Report.Tool, $Report.Cve, $script:NemesIISWindowsCve, $Report.Computer, $Report.Mode, $Report.SinceUtc)
     Write-NemesIISLine
 
     if ($verdict -eq 'COMPROMISED') {
@@ -1570,6 +1795,27 @@ function Write-NemesIISReport {
             Write-NemesIISLine -Text ('    RAN  {0}  from {1}  {2} ms  {3}' -f $request.TimeUtc, $source, $request.TimeTakenMs, $request.Capability) -Color 'Red'
             Write-NemesIISLine -Text ('         {0}' -f $request.Path)
         }
+    }
+    if ([int]$Report.BypassRequestTotal -eq 0) {
+        if ($Report.IisLogsExamined) { Write-NemesIISLine -Text ('  IIS logs, {0}: no request logged with the query inside the path (/? in cs-uri-stem).' -f $script:NemesIISWindowsCve) }
+    } else {
+        $counts = @($Report.BypassRequestsByStatus.Keys | Sort-Object | ForEach-Object { '{0} x {1}' -f $Report.BypassRequestsByStatus[$_], $_ }) -join ', '
+        Write-NemesIISLine -Text ('  IIS logs, {0}: requests that reached the IIS path flaw: {1}, by status: {2}' -f $script:NemesIISWindowsCve, $Report.BypassRequestTotal, $counts) -Color 'Yellow'
+        Write-NemesIISLine -Text '    IIS logged the query inside the path, which an unpatched server does only for these requests. A 2xx may'
+        Write-NemesIISLine -Text '    have returned a protected file, such as a page''s source or web.config. These lines can hold server memory.'
+        $served = @($Report.BypassRequests | Where-Object { $_.Status -match '^2\d\d$' })
+        Write-NemesIISList -Item $served -Limit $limit -Rest 'answered 2xx' -Line {
+            param($request)
+            $source = $request.Client
+            if ($request.Forwarded) { $source = $request.Forwarded + ' via ' + $request.Client }
+            Write-NemesIISLine -Text ('    SERVED  {0}  from {1}  status {2}  {3}' -f $request.TimeUtc, $source, $request.Status, $request.Path) -Color 'Red'
+        }
+    }
+    $crashes = @($Report.WorkerCrashes)
+    if ($crashes.Count -gt 0) {
+        Write-NemesIISLine -Text ('  Worker crashes: the IIS worker crashed in iiscore.dll {0} times, last at {1} UTC.' -f $crashes.Count, $crashes[-1]) -Color 'Yellow'
+        Write-NemesIISLine -Text ('    On an unpatched Exchange server one {0} request can cause this. The crashing request is not in the' -f $script:NemesIISWindowsCve)
+        Write-NemesIISLine -Text '    W3C log; look in the HTTPERR log at the same time. Other faults in that module look the same.'
     }
     if ($Report.CompiledArtifacts.Count -eq 0) {
         Write-NemesIISLine -Text '  Compiled pages: none carrying NemesIIS indicators.'
@@ -1668,6 +1914,12 @@ function Write-NemesIISReport {
         }
         Write-NemesIISLine -Text '  ASP.NET machine keys: regenerate them, including auto-generated ones (the AutoGenKeys registry store), and'
         Write-NemesIISLine -Text '  invalidate sessions. Stolen keys let an attacker forge ViewState and cookies after the host is patched.'
+        $keyFiles = @($Report.FormsExposure | ForEach-Object { $_.StaticMachineKey })
+        if ([int]$Report.BypassRequestTotal -gt 0 -and $keyFiles.Count -gt 0) {
+            Write-NemesIISLine -Text ('  These web.config files hold a static machine key that a {0} request could have disclosed;' -f $script:NemesIISWindowsCve) -Color 'Red'
+            Write-NemesIISLine -Text '  with it an attacker can run code through ViewState even on a patched host. Replace each key:' -Color 'Red'
+            Write-NemesIISList -Item $keyFiles -Limit $limit -Rest 'files' -Line { param($file) Write-NemesIISLine -Text ('    ' + $file) -Color 'Red' }
+        }
         Write-NemesIISLine -Text '  Also: any cloud instance role credentials; service and database accounts used by the applications;'
         Write-NemesIISLine -Text '  anything else those accounts can reach.'
     }
@@ -1690,16 +1942,36 @@ function Write-NemesIISReport {
         foreach ($check in $state.Patch.Checks) {
             $color = 'Green'
             if ($check.Outcome -ne 'at or above the fixed build') { $color = 'Red' }
-            Write-NemesIISLine -Text ('  {0}: installed build {1}, fixed build {2} (KB{3}): {4}' -f $check.Component, $(if ($check.Installed) { $check.Installed } else { 'unknown' }), $check.Fixed, $check.Kb, $check.Outcome) -Color $color
+            $label = 'KB' + $check.Kb
+            if (@($check.PSObject.Properties.Name) -contains 'Note' -and $check.Note -eq 'hotpatch') { $label = 'hotpatch ' + $label }
+            Write-NemesIISLine -Text ('  {0}: installed build {1}, fixed build {2} ({3}): {4}' -f $check.Component, $(if ($check.Installed) { $check.Installed } else { 'unknown' }), $check.Fixed, $label, $check.Outcome) -Color $color
         }
         if ($state.Patch.State -eq 'Patched') { Write-NemesIISLine -Text '  State: at or above Microsoft''s fixed builds.' -Color 'Green' }
-        elseif ($state.Patch.State -eq 'Vulnerable') { Write-NemesIISLine -Text ('  State: VULNERABLE. Needs KB{0} or a later .NET Framework cumulative update, then a restart.' -f ($state.Patch.RequiredKb -join ', KB')) -Color 'Red' }
+        elseif ($state.Patch.State -eq 'Vulnerable') { Write-NemesIISLine -Text ('  State: VULNERABLE. Needs KB{0} or a later cumulative update, then a restart.' -f ($state.Patch.RequiredKb -join ', KB')) -Color 'Red' }
         else { Write-NemesIISLine -Text ('  State: {0}. {1}' -f $state.Patch.State, $state.Patch.Detail) -Color 'Yellow' }
-        if ($state.PendingReboot) { Write-NemesIISLine -Text '  A restart is pending. A .NET update replaces its files and protects running applications only after it.' -Color 'Yellow' }
+        if ($state.PendingReboot) { Write-NemesIISLine -Text '  A restart is pending. An update replaces its files and protects running applications only after it.' -Color 'Yellow' }
         if (-not $state.IisInstalled) { Write-NemesIISLine -Text '  IIS is not installed. Microsoft states that other applications using ASP.NET runtime compilation are affected too.' }
-        Write-NemesIISLine -Text '  Also install the December 2026 Windows cumulative update for CVE-2026-145705 (HTTP.sys, "iis2bleed"), which'
-        Write-NemesIISLine -Text '  is reported to leak machine keys. This script does not check it; if it was missing, rotate machine keys.'
-        Write-NemesIISLine -Text ('  Fix data: {0}, as read on {1}. Check it for later revisions.' -f $script:NemesIISAdvisory, $script:NemesIISFixDate)
+        if (@($state.PSObject.Properties.Name) -contains 'IisUtilVersion' -and $state.IisUtilVersion) { Write-NemesIISLine -Text ('  iisutil.dll, which carries the {0} fix: file version {1}.' -f $script:NemesIISWindowsCve, $state.IisUtilVersion) }
+        if (@($state.PSObject.Properties.Name) -contains 'ExchangeInstalled' -and $state.ExchangeInstalled) {
+            Write-NemesIISLine -Text ('  Exchange Server is installed. Unpatched, one {0} request can crash its OWA or ECP worker. The fix is' -f $script:NemesIISWindowsCve) -Color 'Yellow'
+            Write-NemesIISLine -Text '  this Windows update, not an Exchange update, and a remote probe cannot tell a patched Exchange server apart.' -Color 'Yellow'
+        }
+        Write-NemesIISLine -Text ('  The Windows build test also covers the December fixes for CVE-2026-145705 (HTTP.sys, "iis2bleed") and the')
+        Write-NemesIISLine -Text ('  other IIS flaws, because the {0} update is cumulative. If any was missing, rotate machine keys.' -f $script:NemesIISWindowsCve)
+        Write-NemesIISLine -Text ('  Fix data: {0}, as read on {1}; {2}, as read on {3}. Check them for later revisions.' -f $script:NemesIISAdvisory, $script:NemesIISFixDate, $script:NemesIISWindowsAdvisory, $script:NemesIISWindowsFixDate)
+    }
+    $exposed = @($Report.FormsExposure)
+    if ($exposed.Count -gt 0) {
+        Write-NemesIISLine
+        Write-NemesIISLine -Text ('{0} PRECONDITION' -f $script:NemesIISWindowsCve) -Color 'Cyan'
+        Write-NemesIISLine -Text ('  Sites using Forms authentication with a rule that denies anonymous users: {0}. Microsoft names this as the' -f $exposed.Count)
+        Write-NemesIISLine -Text '  condition for exploitation. On a host without the Windows update, these sites are the ones at risk.'
+        Write-NemesIISList -Item $exposed -Limit $limit -Rest 'sites' -Line {
+            param($site)
+            $key = ''
+            if (@($site.StaticMachineKey).Count -gt 0) { $key = ('; static machine key in {0} web.config files' -f @($site.StaticMachineKey).Count) }
+            Write-NemesIISLine -Text ('    {0}: {1} deny rules{2}' -f $site.Site, $site.DenyRules, $key)
+        }
     }
 
     Write-NemesIISLine
@@ -1740,7 +2012,7 @@ function Write-NemesIISReport {
         Write-NemesIISLine -Text '  2. Run this script again after the restart to confirm the fixed build.'
         Write-NemesIISLine -Text '  3. Keep watching. Patching protects from now on; it says nothing about what happened before.'
     } elseif ($advice -eq 'restart-check') {
-        Write-NemesIISLine -Text '  1. Restart this host. A .NET update replaces its files at restart, so one may already be installed.'
+        Write-NemesIISLine -Text '  1. Restart this host. An update replaces its files at restart, so one may already be installed.'
         Write-NemesIISLine -Text '  2. Run this script again after the restart. If the build is still below the fix, install the update.'
         Write-NemesIISLine -Text '  3. Keep watching. The fix protects from now on; it says nothing about what happened before.'
     } elseif ($advice -eq 'restart') {
@@ -1751,7 +2023,7 @@ function Write-NemesIISReport {
         Write-NemesIISLine -Text '  1. Remove the fix opt-out listed above unless an application needs it, then recycle the application pool.'
         Write-NemesIISLine -Text '  2. Keep watching. The fix protects from now on; it says nothing about what happened before it was installed.'
     } elseif ($advice -eq 'patched') {
-        Write-NemesIISLine -Text '  1. Nothing to install: this host is at or above Microsoft''s fixed build.'
+        Write-NemesIISLine -Text '  1. Nothing to install: this host is at or above Microsoft''s fixed builds.'
         Write-NemesIISLine -Text '  2. Keep watching. The fix protects from now on; it says nothing about what happened before it was installed.'
     } else {
         Write-NemesIISLine -Text '  1. Confirm on the host that the fix is installed and the host restarted. This run could not read the patch state.'
@@ -1798,7 +2070,8 @@ if ($MyInvocation.InvocationName -ne '.') {
                 $report.Patch = [pscustomobject]@{ Attempted = $false; Succeeded = $false; RebootRequired = $false; Detail = $refusal; Installed = @() }
             } else {
                 try {
-                    $report.Patch = Install-NemesIISUpdate -Kb @($report.HostState.Patch.RequiredKb) -MsuPath $MsuPath -RestartPending ([bool]$report.HostState.PendingReboot)
+                    $windowsKb = @($report.HostState.Patch.Checks | Where-Object { $_.Component -like 'Windows*' -and $_.Outcome -eq 'below the fixed build' } | ForEach-Object { $_.Kb })
+                    $report.Patch = Install-NemesIISUpdate -Kb @($report.HostState.Patch.RequiredKb) -WindowsKb $windowsKb -MsuPath $MsuPath -RestartPending ([bool]$report.HostState.PendingReboot)
                 } catch {
                     $failure = $_.Exception.Message
                     if ($_.Exception.HResult -ne 0 -and $failure -notmatch '0x[0-9A-Fa-f]{8}') { $failure += (' (0x{0:X8})' -f $_.Exception.HResult) }

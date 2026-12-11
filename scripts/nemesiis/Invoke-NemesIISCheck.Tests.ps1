@@ -817,3 +817,142 @@ Describe 'Collected evidence' {
         }
     }
 }
+
+Describe 'CVE-2026-105519 Windows fix' {
+    It 'carries a parseable row for each platform in the advisory' {
+        $script:NemesIISWindowsFixTable.Count | Should -Be 12
+        foreach ($row in $script:NemesIISWindowsFixTable) {
+            $row.Kb | Should -Match '^\d{7}$'
+            { [version]$row.Fixed } | Should -Not -Throw
+            if ($row.HotpatchKb) { [version]$row.HotpatchFixed | Should -BeLessThan ([version]$row.Fixed) }
+        }
+    }
+
+    It 'reports <State> for <Name>' -ForEach @(
+        @{ Name = 'Server 2022 on the December 8 update'; Platform = 'Windows Server 2022'; Family = '4.8'; V4 = '4.8.4813.0'; Os = '10.0.20348.6016'; Kb = $null; State = 'Vulnerable'; Required = @('5143584') }
+        @{ Name = 'Server 2022 on the out-of-band update'; Platform = 'Windows Server 2022'; Family = '4.8'; V4 = '4.8.4813.0'; Os = '10.0.20348.6019'; Kb = $null; State = 'Patched'; Required = @() }
+        @{ Name = 'Server 2022 missing both fixes'; Platform = 'Windows Server 2022'; Family = '4.8'; V4 = '4.8.4812.0'; Os = '10.0.20348.6016'; Kb = $null; State = 'Vulnerable'; Required = @('5137287', '5143584') }
+        @{ Name = 'a hotpatched Server 2025'; Platform = 'Windows Server 2025'; Family = '4.8.1'; V4 = '4.8.9366.0'; Os = '10.0.26100.33922'; Kb = @('KB5134633', 'KB5143588'); State = 'Patched'; Required = @() }
+        @{ Name = 'Server 2025 on the December 8 standard update, above the hotpatch build'; Platform = 'Windows Server 2025'; Family = '4.8.1'; V4 = '4.8.9366.0'; Os = '10.0.26100.34029'; Kb = @('KB5134635'); State = 'Vulnerable'; Required = @('5143580') }
+        @{ Name = 'Server 2025 on the December 8 hotpatch'; Platform = 'Windows Server 2025'; Family = '4.8.1'; V4 = '4.8.9366.0'; Os = '10.0.26100.33917'; Kb = @('KB5134633'); State = 'Vulnerable'; Required = @('5143580') }
+        @{ Name = 'Windows 11 24H2 on a later standard update'; Platform = 'Windows 11 version 24H2'; Family = '4.8.1'; V4 = '4.8.9366.0'; Os = '10.0.26100.10300'; Kb = @(); State = 'Patched'; Required = @() }
+        @{ Name = 'a Windows build that could not be read'; Platform = 'Windows Server 2019'; Family = '4.8'; V4 = '4.8.4813.0'; Os = ''; Kb = $null; State = 'Unknown'; Required = @() }
+    ) {
+        $arguments = @{ Platform = $Platform; Family = $Family; HasFramework35 = $false; InstalledV4 = $V4; InstalledV2 = ''; OsBuild = $Os }
+        if ($null -ne $Kb) { $arguments.InstalledKb = $Kb }
+        $result = Get-NemesIISPatchState @arguments
+        $result.State | Should -Be $State
+        @($result.RequiredKb) | Should -Be $Required
+    }
+
+    It 'calls a hotpatch-range build unknown when the installed updates cannot be listed' {
+        $result = Get-NemesIISPatchState -Platform 'Windows Server 2025' -Family '4.8.1' -HasFramework35 $false -InstalledV4 '4.8.9366.0' -InstalledV2 '' -OsBuild '10.0.26100.33922'
+        $result.State | Should -Be 'Unknown'
+        $result.Detail | Should -Match 'hotpatch KB5143588 is installed is unknown'
+    }
+
+    It 'shows the Windows row and the KB to install' {
+        $state = New-HostState -Build '4.8.4813.0' -Pending $false
+        $state.Patch = Get-NemesIISPatchState -Platform 'Windows Server 2022' -Family '4.8' -HasFramework35 $false -InstalledV4 '4.8.4813.0' -InstalledV2 '' -OsBuild '10.0.20348.6016'
+        $root = Join-Path $TestDrive 'windows-row'
+        New-Evidence -Root $root -Outcome 'clean'
+        $text = Get-ReportText -Root $root -HostState $state
+        $text | Should -Match 'Windows \(CVE-2026-105519\): installed build 10\.0\.20348\.6016, fixed build 10\.0\.20348\.6019 \(KB5143584\): below the fixed build'
+        $text | Should -Match 'State: VULNERABLE\. Needs KB5143584 or a later cumulative update'
+        $text | Should -Match 'Install the update and restart'
+    }
+}
+
+Describe 'CVE-2026-105519 in IIS logs' {
+    BeforeAll {
+        $script:BypassLog = Join-Path $TestDrive 'u_ex261210.log'
+        $lines = @($script:Fields,
+            (New-LogLine -Date '2026-12-10' -Time '07:00:00' -Method 'GET' -Stem '/protected/report.aspx.js/?\..\\\?rid=1' -Client '192.0.2.120' -Status 200 -Taken 8),
+            (New-LogLine -Date '2026-12-10' -Time '07:00:01' -Method 'GET' -Stem '/protected/web.config.js/?\..\\\?rid=2' -Client '192.0.2.120' -Status 404 -Taken 3),
+            (New-LogLine -Date '2026-12-10' -Time '07:00:02' -Method 'GET' -Stem '/search/' -Query 'q=/?x' -Client '192.0.2.10' -Status 200 -Taken 5))
+        [System.IO.File]::WriteAllLines($script:BypassLog, $lines, (New-Object System.Text.UTF8Encoding($false)))
+        $script:Ncsa = Join-Path $TestDrive 'ncsa-bypass.log'
+        Set-Content -LiteralPath $script:Ncsa -Value '192.0.2.121 - - [10/Dec/2026:07:00:00 +0000] "GET /protected/report.aspx.js/..?\..\\\?rid=3 HTTP/1.1" 200 512'
+    }
+
+    It 'counts only requests whose logged path holds the query' {
+        $found = Find-NemesIISLogEvidence -File @($script:BypassLog, $script:Ncsa) -SinceUtc ([datetime]'2026-12-01')
+        $found.BypassTotal | Should -Be 2
+        $found.BypassByStatus.'200' | Should -Be 1
+        $found.BypassByStatus.'404' | Should -Be 1
+        $found.Total | Should -Be 0
+        @($found.BypassHits | ForEach-Object { $_.Client }) | Should -Be @('192.0.2.120', '192.0.2.120')
+    }
+
+    It 'grades <Name> as <Expected>' -ForEach @(
+        @{ Name = 'a request answered 2xx'; Values = @{ BypassServed = 1; BypassReached = 2 }; Expected = 'SUSPECTED' }
+        @{ Name = 'requests answered otherwise'; Values = @{ BypassReached = 2 }; Expected = 'TARGETED' }
+        @{ Name = 'a served request beside a NemesIIS 200'; Values = @{ BypassServed = 1; BypassReached = 1; Executed = 1; Attempts = 1 }; Expected = 'LIKELY_COMPROMISED' }
+    ) {
+        Get-NemesIISVerdict @Values | Should -Be $Expected
+    }
+}
+
+Describe 'CVE-2026-105519 precondition' {
+    It 'names sites with Forms authentication and a deny rule, and flags static keys only' {
+        $secure = New-Item -ItemType Directory -Force -Path (Join-Path $TestDrive 'forms-site/admin')
+        Set-Content -LiteralPath (Join-Path $secure.Parent.FullName 'web.config') -Value '<configuration><system.web><authentication mode="Forms" /><machineKey validationKey="fixture-static-key" validation="SHA1" /></system.web></configuration>'
+        Set-Content -LiteralPath (Join-Path $secure 'web.config') -Value '<configuration><system.web><authorization><deny users="?" /></authorization></system.web></configuration>'
+        $auto = New-Item -ItemType Directory -Force -Path (Join-Path $TestDrive 'auto-site')
+        Set-Content -LiteralPath (Join-Path $auto 'web.config') -Value '<configuration><location path="admin"><system.web><authorization><deny users="?" /></authorization></system.web></location><system.web><authentication mode="Forms" /><machineKey validationKey="AutoGenerate,IsolateApps" /></system.web></configuration>'
+        $open = New-Item -ItemType Directory -Force -Path (Join-Path $TestDrive 'open-site')
+        Set-Content -LiteralPath (Join-Path $open 'web.config') -Value '<configuration><system.web><authentication mode="Forms" /></system.web></configuration>'
+        $sites = @(
+            [pscustomobject]@{ Name = 'Secure'; PhysicalPaths = @($secure.Parent.FullName) },
+            [pscustomobject]@{ Name = 'Auto'; PhysicalPaths = @($auto.FullName) },
+            [pscustomobject]@{ Name = 'Open'; PhysicalPaths = @($open.FullName) })
+        $found = @(Find-NemesIISFormsExposure -Site $sites)
+        @($found | ForEach-Object { $_.Site }) | Should -Be @('Secure', 'Auto')
+        @($found[0].StaticMachineKey).Count | Should -Be 1
+        @($found[1].StaticMachineKey).Count | Should -Be 0
+    }
+}
+
+Describe 'Update selection' {
+    BeforeAll {
+        $script:Offer = @{
+            Windows = [pscustomobject]@{ Title = '2026-12 Cumulative Update for Microsoft server operating system version 21H2 for x64-based Systems (KB5143584)'; KBArticleIDs = @('5143584') }
+            LaterWindows = [pscustomobject]@{ Title = '2027-01 Cumulative Update for Microsoft server operating system version 21H2 for x64-based Systems (KB5150001)'; KBArticleIDs = @('5150001') }
+            Framework = [pscustomobject]@{ Title = '2026-12 Cumulative Update for .NET Framework 3.5, 4.8 and 4.8.1 for Microsoft server operating system version 21H2 (KB5137287)'; KBArticleIDs = @('5137287') }
+            LaterFramework = [pscustomobject]@{ Title = '2027-01 Cumulative Update for .NET Framework 3.5, 4.8 and 4.8.1 for Microsoft server operating system version 21H2 (KB5150002)'; KBArticleIDs = @('5150002') }
+        }
+    }
+
+    It 'chooses <Name>' -ForEach @(
+        @{ Name = 'the named Windows update'; Offered = @('Windows', 'LaterFramework'); Kb = @('5143584'); WindowsKb = @('5143584'); Expected = @('Windows') }
+        @{ Name = 'a later Windows update, not a .NET one, when the named one is not offered'; Offered = @('LaterWindows', 'LaterFramework'); Kb = @('5143584'); WindowsKb = @('5143584'); Expected = @('LaterWindows') }
+        @{ Name = 'the named .NET update and a later Windows update'; Offered = @('Framework', 'LaterWindows'); Kb = @('5137287', '5143584'); WindowsKb = @('5143584'); Expected = @('Framework', 'LaterWindows') }
+        @{ Name = 'a later .NET update for a .NET-only need'; Offered = @('LaterWindows', 'LaterFramework'); Kb = @('5137287'); WindowsKb = @(); Expected = @('LaterFramework') }
+    ) {
+        $offered = @($Offered | ForEach-Object { $script:Offer[$_] })
+        $choice = Select-NemesIISOfferedUpdate -Offered $offered -Kb $Kb -WindowsKb $WindowsKb
+        @($choice.Updates | ForEach-Object { $update = $_; @($script:Offer.Keys | Where-Object { $script:Offer[$_] -eq $update }) }) | Should -Be $Expected
+    }
+}
+
+Describe 'CVE-2026-105519 in collected evidence' {
+    It 'reports a served request, the precondition and the keys to replace without revealing them' {
+        $root = Join-Path $TestDrive 'path-bypass'
+        New-Evidence -Root $root -Outcome 'clean'
+        $log = Join-Path $root 'LogFiles/W3SVC1/u_ex261209.log'
+        [System.IO.File]::AppendAllLines($log, [string[]]@(
+                (New-LogLine -Time '07:00:00' -Method 'GET' -Stem '/protected/web.config.js/?\..\\\?rid=1' -Client '192.0.2.120' -Status 200 -Taken 8),
+                (New-LogLine -Time '07:00:01' -Method 'GET' -Stem '/protected/report.aspx.js/?\..\\\?rid=2' -Client '192.0.2.120' -Status 404 -Taken 3)))
+        Set-Content -LiteralPath (Join-Path $root 'wwwroot/web.config') -Value '<configuration><system.web><authentication mode="Forms" /><authorization><deny users="?" /></authorization><machineKey validationKey="fixture-static-key" validation="SHA1" /></system.web></configuration>'
+        $run = Invoke-Check -Root $root
+        $run.Exit | Should -Be 2
+        $run.Report.Verdict | Should -Be 'SUSPECTED'
+        $run.Report.BypassRequestTotal | Should -Be 2
+        $run.Text | Should -Match 'CVE-2026-105519 requests: 2 \(1 x 200, 1 x 404\)'
+        $run.Text | Should -Match 'SERVED  2026-12-09 07:00:00  from 192\.0\.2\.120  status 200'
+        $run.Text | Should -Match 'CVE-2026-105519 PRECONDITION'
+        $run.Text | Should -Match 'hold a static machine key that a CVE-2026-105519 request could have disclosed'
+        $run.Text | Should -Not -Match 'fixture-static-key'
+        $run.Json | Should -Not -Match 'fixture-static-key'
+    }
+}

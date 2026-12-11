@@ -65,7 +65,7 @@ Exploitation of CVE-2026-142748 was worked first-hand on 9-10 December 2026. One
 |---|---|---|
 | Quote prefix `/:<quote>,1)`, alone or after a cookieless token such as `/(X(A))/` | `NemesIIS_Exploit_URI` | `1004849` |
 | VB.NET in the path, with raw or encoded U+2028 between statements and spaces, `+` or `%20` inside them | `NemesIIS_Code_Injection_Path`, in any order | `1004840`, `1004841`, in any order |
-| Cookieless token with a trailing `/..` | `NemesIIS_Cookieless_Traversal` | `1004842` |
+| Cookieless token with a trailing `/..`, the same shape as [CVE-2026-105519](#iis-path-equivalence-cve-2026-105519-december-2026) | `NemesIIS_Cookieless_Traversal`; also `IIS_Path_Equivalence` | `1004842`; also `1004868` |
 | WinSxS webadmin target | `NemesIIS_WinSxS_Path`; `NemesIIS_WinSxS_Burst` for three paths from one client, or paths from more than one client to one server | `1004843` |
 | Status: here `200` was execution, `404` a wrong build, `500` a failed attempt; elsewhere each has misled | Status, body length and delay on every request notice; `NemesIIS_Likely_Execution` on `200` | `1004850` on `200` |
 | Response header `X-Marker: hackedhacked` or `pwned`, `X-VulTriggered`, or the public proof of concept's `X-NemesIIS`; body beginning `NEMESIIS-RCE:`; `RCE:` in the response to an exploit path | `NemesIIS_Response_Marker` | `1004851`-`1004854`, `1004862` |
@@ -99,3 +99,24 @@ Limits:
 - The Huntress indicators come from other organisations' intrusions and include a cloud storage bucket and a Cloudflare Workers name. They are hunt context with the same review date as the incident's addresses, not a blocklist. `un.info.np` is a legitimate site that hosted a web shell, so only its URL is listed; `watchtowr.com`, which Huntress's file lists as a reference, is left out. URL and file-hash matches need visible HTTP and Zeek's file hashing.
 - WSUS and RD Web Access run on IIS with ASP.NET and appear in exploitation reports. The shared hunt's `external_wsus_port` and `wsus_admin_uri` findings show external reach to WSUS servers; the [NemesIIS vendor watchlist](https://github.com/malwarejake/nemesiis-vendor-watchlist) lists other products that ship on IIS with ASP.NET, as a guide to which servers to check first.
 - Cloud-metadata probing from a compromised server was evaluated as a network detection and rejected. Link-local metadata requests did not reach the sensor, and metadata hostnames were resolved routinely by legitimate software. It would need a per-host baseline.
+
+### IIS path equivalence, CVE-2026-105519, December 2026
+
+Microsoft fixed [CVE-2026-105519](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-105519) out of band on 10 December 2026 and reports it exploited; CISA added it to the Known Exploited Vulnerabilities catalog the same day. An unauthenticated request gets past ASP.NET Forms-authentication access rules and, depending on the application, can return protected files, including `web.config`. A static `machineKey` in a disclosed `web.config` lets an attacker forge ViewState and run code, even after the host is patched. The fix is in the Windows cumulative update (`iisutil.dll`), not a .NET update. These detections were not built from an incident: they follow Microsoft's [customer guidance](https://www.microsoft.com/en-us/msrc/blog/2026/12/customer-guidance-for-the-out-of-band-iis-security-update-cve-2026-105519) and [Azure WAF rule](https://techcommunity.microsoft.com/blog/azurenetworksecurityblog/addressing-cve-2026-105519-upgrade-guidance-and-azure-waf-mitigations/4581166), the request form of a [public proof of concept](https://github.com/dinosn/CVE-2026-105519), and the patch analysis [published by CyberOK](https://github.com/cyberok-org/CVE-2026-105519). The rules and tests here are original; none of CyberOK's material, which is not licensed for reuse, was copied.
+
+| Observed | Zeek | Suricata |
+|---|---|---|
+| A cookieless token named by an upper-case letter, such as `/(X(A))/`, then a dot-dot segment right before the query mark, literal or `%3F`, with raw or encoded separators and dots | `IIS_Path_Equivalence`, with status, body length and delay | `1004868` |
+| The same with a lower-case token: Microsoft's case-folding WAF rule matches it, and in CyberOK's lab it did not reach the bug | `IIS_Path_Equivalence`, kind says probe | `1004869` (`attempted-recon`) |
+| A cookieless token with a trailing `/..` before a literal `?` | `NemesIIS_Cookieless_Traversal` | `1004842`, now labelled for both CVEs |
+| On the host: IIS logged the query inside `cs-uri-stem` (`/?`), which an unpatched server does for these requests; worker crashes in `iiscore.dll`; sites using Forms authentication with a deny rule for anonymous users | Not visible to a sensor | [Host check](scripts/nemesiis/) 1.3.0 |
+
+The NemesIIS exploit requests in this repository's fixtures have the same shape, a cookieless token and `/..` before the query, so `1004868` and `IIS_Path_Equivalence` also fire on them. A NemesIIS request on a server missing both fixes may reach this flaw too; whether it does was not tested.
+
+Limits:
+
+- **Requires visible HTTP** and the raw request target. A normalising proxy or decoder that resolves the dot-dot segment removes the shape.
+- The percent-encoded query mark matters on Exchange: CyberOK reports that one such unauthenticated request crashed an unpatched OWA or ECP worker in about half of its attempts, while it did not reach the bug on a plain IIS server. `1004842` missed this form; `1004868` covers it.
+- Two stacked tokens before the dot-dot segment match the shape, and an encoded token or query mark matches on plain IIS where it may not reach the bug. Neither is legitimate traffic. In the replay fixture an ordinary cookieless session, a plain `/../` traversal, and a token inside the query string stay silent; production false-positive rates are not measured.
+- A match says the request had the exploit's shape, not that the server was unpatched or that a file was served. A `200` with a body to such a request is worth checking against the host; the host check's `/?` evidence is stronger, because a patched server logs the same request with a clean stem.
+- Microsoft states that WAF rules do not catch every variant. Neither do these.

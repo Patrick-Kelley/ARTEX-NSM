@@ -34,6 +34,17 @@ jq -es 'all(.[]; .["id.orig_h"] != "192.0.2.54" or
   .note != "LocalNSM::NemesIIS_Marker_Header")' notice.log
 jq -es '[.[] | select(.note == "LocalNSM::NemesIIS_WinSxS_Burst" and
   .["id.orig_h"] == "192.0.2.42")] | length == 1' notice.log
+# CVE-2026-105519: the request shape, including the NemesIIS requests that share it, the encoded query mark
+# and a lower-case probe; nothing for an ordinary cookieless session, plain traversal or a token in the query.
+jq -es '
+  (map(select(.note == "LocalNSM::IIS_Path_Equivalence")) as $found |
+   ($found | map(.["id.orig_h"]) | unique) ==
+     (["192.0.2.48","192.0.2.53","192.0.2.60","192.0.2.61","192.0.2.77","192.0.2.78","192.0.2.79",
+       "192.0.2.80","192.0.2.81","192.0.2.100","192.0.2.101","192.0.2.102","192.0.2.103","198.51.100.20"] | sort) and
+   ($found | map(select(.msg | contains("probe shape")) | .["id.orig_h"]) | unique) == ["192.0.2.101"] and
+   all($found[]; .msg | startswith("HTTP request 1 showed an IIS CVE-2026-105519 network marker"))) and
+  all(.[]; .["id.orig_h"] | test("^192\\.0\\.2\\.10[4-6]$") | not)
+' notice.log
 suricata -V
 mkdir suricata
 home='vars.address-groups.HOME_NET=[198.51.100.0/24]'
@@ -56,7 +67,8 @@ jq -e '
    [1004844,"192.0.2.41"],[1004844,"192.0.2.54"],
    [1004845,"192.0.2.41"],[1004846,"192.0.2.44"],
    [1004847,"192.0.2.43"],[1004848,"192.0.2.55"],
-   [1004849,"192.0.2.40"]]
+   [1004849,"192.0.2.40"],
+   [1004868,"192.0.2.48"],[1004868,"192.0.2.53"]]
 ' "$work/alerts.json"
 jq -e '
   (["192.0.2.60","192.0.2.61","192.0.2.77","192.0.2.78","192.0.2.79",
@@ -77,13 +89,22 @@ jq -e '
    [range(70;77) | [1004850,"192.0.2.\(.)"]] | sort)
 ' "$work/alerts.json"
 jq -e '
-  map(select(.[0] >= 1004862)) | unique ==
+  map(select(.[0] >= 1004862 and .[0] <= 1004867)) | unique ==
   ([[1004862,"192.0.2.97"],[1004864,"192.0.2.97"],
     [1004865,"198.51.100.44"],[1004865,"198.51.100.47"],
     [1004866,"198.51.100.45"],[1004867,"198.51.100.46"],[1004863,"198.51.100.20"]] +
    (["60","61","77","78","79","80","81"] | map([1004863,"192.0.2." + .])) | sort)
 ' "$work/alerts.json"
 jq -e 'all(.[]; .[1] | test("^192\\.0\\.2\\.9[0-4]$") | not)' "$work/alerts.json"
+jq -e '
+  (map(select(.[0] >= 1004868)) | unique ==
+    ([[1004869,"192.0.2.101"]] +
+     (["192.0.2.48","192.0.2.53","192.0.2.60","192.0.2.61","192.0.2.77","192.0.2.78","192.0.2.79",
+       "192.0.2.80","192.0.2.81","192.0.2.100","192.0.2.102","192.0.2.103","198.51.100.20"] | map([1004868, .])) | sort)) and
+  (map(select(.[0] == 1004842 and (.[1] | test("^192\\.0\\.2\\.10[0-9]$")))) | unique ==
+    [[1004842,"192.0.2.100"],[1004842,"192.0.2.101"],[1004842,"192.0.2.103"]]) and
+  all(.[]; .[1] | test("^192\\.0\\.2\\.10[4-6]$") | not)
+' "$work/alerts.json"
 mkdir path-limit
 cd path-limit
 zeek -r "$pcap" "$root/nemesiis.zeek" LogAscii::use_json=T \
