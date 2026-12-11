@@ -358,4 +358,22 @@ for index, (uri, status) in enumerate((
         ('/app/..?next=/(X(A))/', 302))):
     exchange_stream('192.0.2.%d' % (100 + index), iis, 41300 + index, [(get(uri), reply(status, b'source'))])
 
+# Contact from local hosts with post-exploitation infrastructure reported by Acronis TRU. The last
+# request has the Cobalt Strike URI without its User-Agent and must not fire SID 1004873.
+cobalt_agent = 'Mozilla/5.0 (Windows; U; Windows NT 5.1; fr; rv:1.9.2) Gecko/20100115 Firefox/3.6'
+exchange_stream('198.51.100.48', '144.31.6.10', 41400, [], dport=7444)
+query = (Ether(src='02:00:00:00:00:01', dst='02:00:00:00:00:02') / IP(src='198.51.100.49', dst='192.0.2.53') /
+         UDP(sport=41401, dport=53) / DNS(id=4140, rd=1, qd=DNSQR(qname='179.43.175.22.nip.io')))
+clock[0] += 0.01
+query.time = clock[0]
+all_packets.append(query)
+hello = bytes(TLS(msg=[TLSClientHello(ext=[TLS_Ext_ServerName(servernames=[ServerName(servername=b'friend-longest-interested-clients.trycloudflare.com')])])]))
+exchange_stream('198.51.100.50', '203.0.113.51', 41402, [(hello, None)], dport=443)
+exchange_stream('198.51.100.51', '203.0.113.52', 41403,
+                [(('GET /Swagger/Display/ver2/ HTTP/1.1\r\nHost: 203.0.113.52\r\nUser-Agent: %s\r\n\r\n' % cobalt_agent).encode(), reply(200, b'ok'))])
+exchange_stream('198.51.100.52', '203.0.113.52', 41404,
+                [(b'GET /Swagger/Display/ver2/ HTTP/1.1\r\nHost: 203.0.113.52\r\nUser-Agent: Mozilla/5.0\r\n\r\n', reply(200, b'ok'))])
+exchange_stream('198.51.100.53', '45.86.68.64', 41405,
+                [(b'GET /1.ps1 HTTP/1.1\r\nHost: 45.86.68.64\r\n\r\n', reply(404, b'missing'))])
+
 wrpcap(sys.argv[1], all_packets)

@@ -97,13 +97,18 @@ jq -e '
 ' "$work/alerts.json"
 jq -e 'all(.[]; .[1] | test("^192\\.0\\.2\\.9[0-4]$") | not)' "$work/alerts.json"
 jq -e '
-  (map(select(.[0] >= 1004868)) | unique ==
+  (map(select(.[0] >= 1004868 and .[0] <= 1004869)) | unique ==
     ([[1004869,"192.0.2.101"]] +
      (["192.0.2.48","192.0.2.53","192.0.2.60","192.0.2.61","192.0.2.77","192.0.2.78","192.0.2.79",
        "192.0.2.80","192.0.2.81","192.0.2.100","192.0.2.102","192.0.2.103","198.51.100.20"] | map([1004868, .])) | sort)) and
   (map(select(.[0] == 1004842 and (.[1] | test("^192\\.0\\.2\\.10[0-9]$")))) | unique ==
     [[1004842,"192.0.2.100"],[1004842,"192.0.2.101"],[1004842,"192.0.2.103"]]) and
   all(.[]; .[1] | test("^192\\.0\\.2\\.10[4-6]$") | not)
+' "$work/alerts.json"
+jq -e '
+  map(select(.[0] >= 1004870)) | unique ==
+  [[1004870,"198.51.100.48"],[1004870,"198.51.100.53"],[1004871,"198.51.100.49"],
+   [1004872,"198.51.100.50"],[1004873,"198.51.100.51"]]
 ' "$work/alerts.json"
 mkdir path-limit
 cd path-limit
@@ -194,10 +199,13 @@ jq -e 'any(.[]; .client == "192.0.2.80" and (.msg | endswith("no response seen")
 jq -e 'all(.[]; .client | test("^192\\.0\\.2\\.9[0-4]$") | not)' findings.json
 jq -es '
   map([.["seen.indicator"], (.sources | join(","))]) | unique ==
-  [["129.226.91.205","Huntress-NemesIIS"],["134.209.214.41","Incident-NemesIIS-confirmed"],
+  ([["129.226.91.205","Huntress-NemesIIS"],["134.209.214.41","Incident-NemesIIS-confirmed"],
    ["137.184.195.44","Incident-NemesIIS-confirmed"],["149.104.111.71","Huntress-NemesIIS"],
    ["149.104.111.71/x","Huntress-NemesIIS"],["75.127.14.90","Incident-NemesIIS-probable"],
    ["79.133.42.141","Incident-NemesIIS-confirmed"],["91.224.92.155","Incident-NemesIIS-confirmed"],
-   ["c05.45-39-198-18.sslip.io","Huntress-NemesIIS"],["td-pool-01.f1push-eino.workers.dev","Huntress-NemesIIS"]]
+   ["c05.45-39-198-18.sslip.io","Huntress-NemesIIS"],["td-pool-01.f1push-eino.workers.dev","Huntress-NemesIIS"],
+   ["144.31.6.10","Acronis-TRU-NemesIIS"],["179.43.175.22.nip.io","Acronis-TRU-NemesIIS"],
+   ["45.86.68.64","Acronis-TRU-NemesIIS"],["45.86.68.64/1.ps1","Acronis-TRU-NemesIIS"],
+   ["friend-longest-interested-clients.trycloudflare.com","Acronis-TRU-NemesIIS"]] | sort)
 ' intel.log
 echo 'PASS: NemesIIS Zeek and Suricata replay'

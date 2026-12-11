@@ -18,7 +18,8 @@ The script is read-only unless -Patch is given. It examines:
   - process-creation events, for programs and VB compilers started by the IIS worker process, and
     file-access event 4663 for the IIS worker reading the WinSxS webadmin page (live hosts only)
   - Application crash events, for IIS worker crashes in iiscore.dll (live hosts only)
-  - web roots, Temp, Startup and scheduled-task folders for tooling reported in NemesIIS intrusions
+  - web roots, Temp, Startup, ProgramData and scheduled-task folders, Run values and local account names for
+    tooling reported in NemesIIS intrusions
   - configuration that opts out of part of Microsoft's fix, and sites that meet the CVE-2026-105519
     precondition (Forms authentication with a rule that denies anonymous users)
   - the installed .NET Framework builds and the Windows build against Microsoft's fixed builds (live hosts only)
@@ -150,7 +151,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$script:NemesIISVersion = '1.3.0'
+$script:NemesIISVersion = '1.4.0'
 $script:NemesIISCve = 'CVE-2026-142748'
 $script:NemesIISAdvisory = 'https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748'
 # Microsoft's Security Updates table for this CVE, revision 2 of 2026-12-09, read on 2026-12-10.
@@ -566,14 +567,24 @@ function Find-NemesIISMarkerFile {
 function Get-NemesIISCommandFinding {
     # What a command started by the IIS worker shows about the attacker, or an empty string.
     param([string]$Image, [string]$CommandLine)
-    $text = ([string]$Image + ' ' + [string]$CommandLine).ToLowerInvariant()
-    if ($text -match 'nemesiis-r|__nem_') { return 'exploit marker in the command line' }
+    # cmd.exe drops a caret before an ordinary character, so NEMESIIS-^CHK runs as NEMESIIS-CHK.
+    $text = ([string]$Image + ' ' + [string]$CommandLine).ToLowerInvariant().Replace('^', '')
+    if ($text -match 'nemesiis|__nem_') { return 'exploit marker in the command line' }
     if ($text -match 'set\s+/a\s+"?\d{4,8}\s*[-+]\s*\d{1,8}') { return 'arithmetic canary (set /a) used to prove code execution' }
     if ($text -match '\\temp\\o_[a-z0-9_-]{6}\.txt|\\temp\\kb\d{4,}\.tmp') { return 'output redirected to a payload marker file' }
     if ($text -match '(^|[\\\s"])(findstr|find)(\.exe)?\b' -and $text -match 'machinekey|validationkey|decryptionkey') { return 'search for ASP.NET machine keys' }
     if ($text -match '(^|[\\\s"])reg(\.exe)?\b' -and $text -match '\bquery\b' -and $text -match 'asp\.net') { return 'query of the ASP.NET registry key that holds auto-generated machine keys' }
     if ($text -match 'aspnet_regiis' -and $text -match '-pdf?\b' -and $text -match 'machinekey') { return 'decryption of the machineKey section' }
     if ($text -match 'appcmd' -and $text -match 'machinekey') { return 'read of the machineKey configuration' }
+    if ($text -match 'webconfigurationmanager' -and $text -match 'machinekey') { return 'read of the machine key from the running application' }
+    if ($text -match '(^|[\\\s"])(findstr|find|select-string)(\.exe)?\b' -and $text -match 'connectionstring|aws_secret_access_key|database_url') { return 'search for application secrets' }
+    if ($text -match '169\.254\.169\.254|metadata/identity/oauth2/token') { return 'request for cloud instance credentials' }
+    if ($text -match 'add-mppreference' -and $text -match '-exclusion') { return 'Microsoft Defender exclusion added' }
+    if ($text -match '(^|[\\\s"])net1?(\.exe)?\s+(user\s+\S+\s+\S*\s*/add|localgroup\s+.*\s/add)') { return 'local account created or added to a group' }
+    if ($text -match '(^|[\\\s"])tar(\.exe)?\s+-c') { return 'files archived with tar' }
+    if ($text -match '(^|[\\\s"])certutil(\.exe)?\b' -and $text -match '-urlcache|-decode|-encode') { return 'certutil used to download, encode or decode a file' }
+    if ($text -match '(^|[\\\s"])mshta(\.exe)?\s+"?https?:') { return 'remote HTA payload run with mshta' }
+    if ($text -match '\becho\s+rce:') { return 'exploit marker in the command line' }
     return ''
 }
 
@@ -662,10 +673,12 @@ function Find-NemesIISCarrierRead {
 }
 
 function Find-NemesIISPersistence {
-    # Files, folders and tasks that tooling left on servers in reported NemesIIS intrusions (Huntress,
-    # 2026-12-10). Each is attacker tooling wherever it is found, so no time window applies.
+    # Files, folders and tasks that tooling left on servers in reported NemesIIS intrusions (Huntress and
+    # Acronis TRU, 2026-12-10). Each is attacker tooling wherever it is found, so no time window applies.
+    # RunValue holds registry Run values as "<key>\<name>"; LocalAccount holds local account names.
     param([string[]]$WebRoot, [string]$WindowsTemp, [string]$ProgramData, [string[]]$StartupDir, [string[]]$TempDir,
-        [string]$TaskDir, [string[]]$DefenderExclusion, [datetime]$SinceUtc, [int]$MaxDirectories = 20000)
+        [string]$TaskDir, [string[]]$DefenderExclusion, [datetime]$SinceUtc, [int]$MaxDirectories = 20000,
+        [string[]]$RunValue = @(), [string[]]$LocalAccount = @())
     $found = New-Object System.Collections.Generic.List[object]
     $recent = New-Object System.Collections.Generic.List[object]
     $add = { param($kind, $path) $found.Add([pscustomobject]@{ Kind = $kind; Path = (ConvertTo-NemesIISSafeText -Text $path -Max 300) }) }
@@ -686,8 +699,16 @@ function Find-NemesIISPersistence {
     }
 
     if ($ProgramData -and (Test-Path -LiteralPath (Join-Path -Path $ProgramData -ChildPath 'netsvc'))) { & $add 'cryptominer folder' (Join-Path -Path $ProgramData -ChildPath 'netsvc') }
+    # Acronis TRU, 2026-12-10: the self-reinstalling implant, the copied PowerShell of the second wave and miner folders.
+    if ($ProgramData -and (Test-Path -LiteralPath $ProgramData -PathType Container)) {
+        foreach ($name in @('winsvc.exe', 'pwsh.exe')) {
+            $path = Join-Path -Path $ProgramData -ChildPath $name
+            if (Test-Path -LiteralPath $path -PathType Leaf) { & $add 'attacker tool in ProgramData' $path }
+        }
+        foreach ($folder in @(Get-ChildItem -LiteralPath $ProgramData -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '.k-*' })) { & $add 'cryptominer folder' $folder.FullName }
+    }
     if ($WindowsTemp) {
-        foreach ($name in @('gp.exe', 'svchost.exe', 'nm-helper.exe', 'netsvc.exe', 'netsrv.exe')) {
+        foreach ($name in @('gp.exe', 'svchost.exe', 'nm-helper.exe', 'netsvc.exe', 'netsrv.exe', 'iis2.exe', 'nc.exe', 'nc64.exe', 'GodPotato-NET4.exe', 'p.ps1', 'b.dat', 'rb.ps1', 'credscan6.ps1')) {
             $path = Join-Path -Path $WindowsTemp -ChildPath $name
             if (Test-Path -LiteralPath $path -PathType Leaf) { & $add 'attacker tool in Windows Temp' $path }
         }
@@ -695,14 +716,33 @@ function Find-NemesIISPersistence {
     foreach ($directory in @(@($WindowsTemp) + @($TempDir) | Where-Object { $_ } | Select-Object -Unique)) {
         $staging = Join-Path -Path $directory -ChildPath 'EdgeComponentStaging'
         if (Test-Path -LiteralPath $staging) { & $add 'staging folder of a Python backdoor' $staging }
-        foreach ($file in @(Get-ChildItem -LiteralPath $directory -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[0-9A-Fa-f]{8}_svc\.cmd$' })) { & $add 'persistence script' $file.FullName }
+        foreach ($file in @(Get-ChildItem -LiteralPath $directory -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[0-9A-Fa-f]{8}_svc\.cmd$' -or $_.Name -eq 'winsvc.exe' -or $_.Name -eq 'iv4.ps1' })) {
+            if ($file.Name -match '_svc\.cmd$') { & $add 'persistence script' $file.FullName } else { & $add 'attacker tool in a Temp folder' $file.FullName }
+        }
+        foreach ($folder in @(Get-ChildItem -LiteralPath $directory -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($folder.Name -match '^hdbnljaf-[0-9A-Fa-f]{8}$') { & $add 'working folder of the password stealer' $folder.FullName }
+            elseif ($folder.Name -match '^W\d+$' -and (Test-Path -LiteralPath (Join-Path -Path $folder.FullName -ChildPath 'zoom.exe') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path -Path $folder.FullName -ChildPath 'WINMM.dll') -PathType Leaf)) {
+                & $add 'signed zoom.exe beside a WINMM.dll it side-loads' $folder.FullName
+            }
+        }
     }
     foreach ($directory in @($StartupDir | Where-Object { $_ } | Select-Object -Unique)) {
-        foreach ($file in @(Get-ChildItem -LiteralPath $directory -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'MicrosoftEdgeUpdate.cmd' -or $_.Name -match '^[0-9A-Fa-f]{8}_svc\.cmd$' })) { & $add 'persistence script in a Startup folder' $file.FullName }
+        foreach ($file in @(Get-ChildItem -LiteralPath $directory -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'MicrosoftEdgeUpdate.cmd' -or $_.Name -match '^[0-9A-Fa-f]{8}_svc\.cmd$' -or $_.Name -eq 'WinComponent.lnk' })) { & $add 'persistence script in a Startup folder' $file.FullName }
     }
     if ($TaskDir -and (Test-Path -LiteralPath $TaskDir -PathType Container)) {
         # Genuine Edge update tasks carry a GUID or Core/UA suffix, not four hex digits.
         foreach ($file in @(Get-ChildItem -LiteralPath $TaskDir -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^MicrosoftEdgeUpdateTask[0-9A-Fa-f]{4}$' })) { & $add 'scheduled task named like the backdoor''s' $file.FullName }
+        # The implant's tasks sit at the root of the task folder. WinUpdate is too common a name to count alone.
+        $implant = @(Get-ChildItem -LiteralPath $TaskDir -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'WinComponent' -or $_.Name -eq 'WinWatchdog' })
+        foreach ($file in $implant) { & $add 'scheduled task of the self-reinstalling implant' $file.FullName }
+        $update = Join-Path -Path $TaskDir -ChildPath 'WinUpdate'
+        if ($implant.Count -gt 0 -and (Test-Path -LiteralPath $update -PathType Leaf)) { & $add 'scheduled task of the self-reinstalling implant' $update }
+    }
+    foreach ($entry in @($RunValue | Where-Object { $_ })) {
+        if ([string]$entry -match '(?i)\\WinComponent$') { & $add 'Run value of the self-reinstalling implant' $entry }
+    }
+    foreach ($account in @($LocalAccount | Where-Object { $_ })) {
+        if ([string]$account -match '(?i)^svc_iis[0-9a-f]{6}$') { & $add 'local account named like those created in NemesIIS intrusions' $account }
     }
     foreach ($path in @($DefenderExclusion)) {
         if ([string]$path -match '(?i)\\programdata\\netsvc') { & $add 'Microsoft Defender exclusion for the cryptominer folder' $path }
@@ -1606,6 +1646,20 @@ function Invoke-NemesIISAssessment {
         } catch {
             & $note 'Microsoft Defender exclusions' 'unavailable' 'The exclusion list could not be read; it is readable by SYSTEM.'
         }
+        # Run values of the machine and of every loaded user hive, as "<key>\<name>".
+        $runKeys = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run') +
+            @(Get-ChildItem -LiteralPath 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue | ForEach-Object { 'Registry::{0}\Software\Microsoft\Windows\CurrentVersion\Run' -f $_.Name })
+        $runValues = New-Object System.Collections.Generic.List[string]
+        foreach ($key in $runKeys) {
+            try { foreach ($name in @((Get-Item -LiteralPath $key -ErrorAction Stop).GetValueNames())) { $runValues.Add(($key + '\' + $name)) } } catch { continue }
+        }
+        $persistArgs.RunValue = $runValues.ToArray()
+        try {
+            $computer = [ADSI]('WinNT://{0},computer' -f $env:COMPUTERNAME)
+            $persistArgs.LocalAccount = @($computer.Children | Where-Object { $_.SchemaClassName -eq 'User' } | ForEach-Object { [string]$_.Name[0] })
+        } catch {
+            & $note 'Local accounts' 'unavailable' ('Local accounts could not be listed: {0}' -f $_.Exception.Message)
+        }
         foreach ($bitness in @('Framework', 'Framework64')) {
             foreach ($name in @('machine.config', 'web.config')) { $optOutFiles += Join-Path -Path $env:windir -ChildPath ('Microsoft.NET\{0}\v4.0.30319\Config\{1}' -f $bitness, $name) }
         }
@@ -1616,7 +1670,7 @@ function Invoke-NemesIISAssessment {
     }
     $persistence = Find-NemesIISPersistence @persistArgs
     if ($Live -or $persistence.DirectoriesExamined -gt 0 -or ($WindowsTempPath -and (Test-Path -LiteralPath $WindowsTempPath -PathType Container))) {
-        & $note 'Persistence locations' 'examined' ('web root folders: {0}; Windows Temp{1}.' -f $persistence.DirectoriesExamined, $(if ($Live) { ', Temp and Startup folders of every profile, scheduled tasks and the cryptominer folder' } else { ' only' }))
+        & $note 'Persistence locations' 'examined' ('web root folders: {0}; Windows Temp{1}.' -f $persistence.DirectoriesExamined, $(if ($Live) { ', Temp and Startup folders of every profile, scheduled tasks, Run values, local accounts, ProgramData and the cryptominer folders' } else { ' only' }))
     } else {
         & $note 'Persistence locations' 'unavailable' 'No web root or Temp folder was given or found.'
     }
@@ -1950,6 +2004,10 @@ function Write-NemesIISReport {
         elseif ($state.Patch.State -eq 'Vulnerable') { Write-NemesIISLine -Text ('  State: VULNERABLE. Needs KB{0} or a later cumulative update, then a restart.' -f ($state.Patch.RequiredKb -join ', KB')) -Color 'Red' }
         else { Write-NemesIISLine -Text ('  State: {0}. {1}' -f $state.Patch.State, $state.Patch.Detail) -Color 'Yellow' }
         if ($state.PendingReboot) { Write-NemesIISLine -Text '  A restart is pending. An update replaces its files and protects running applications only after it.' -Color 'Yellow' }
+        if ($state.Build -eq 9200 -or $state.Build -eq 9600) {
+            Write-NemesIISLine -Text '  Windows Server 2012 and 2012 R2 get no update for these flaws, and public reporting states they are vulnerable.' -Color 'Red'
+            Write-NemesIISLine -Text '  Take this server off the internet, or move its sites to a supported version of Windows.' -Color 'Red'
+        }
         if (-not $state.IisInstalled) { Write-NemesIISLine -Text '  IIS is not installed. Microsoft states that other applications using ASP.NET runtime compilation are affected too.' }
         if (@($state.PSObject.Properties.Name) -contains 'IisUtilVersion' -and $state.IisUtilVersion) { Write-NemesIISLine -Text ('  iisutil.dll, which carries the {0} fix: file version {1}.' -f $script:NemesIISWindowsCve, $state.IisUtilVersion) }
         if (@($state.PSObject.Properties.Name) -contains 'ExchangeInstalled' -and $state.ExchangeInstalled) {
@@ -1981,6 +2039,8 @@ function Write-NemesIISReport {
         Write-NemesIISLine -Text '  2. Preserve memory, IIS logs, Temporary ASP.NET Files, the Windows Temp directory and event logs.'
         Write-NemesIISLine -Text '  3. Reset and rotate everything listed above, from a host you trust, and assume it was all taken.'
         Write-NemesIISLine -Text '     Web shells and scheduled tasks survive patching and restarts; only a rebuild removes what was not found.'
+        Write-NemesIISLine -Text '     If you clean up before rebuilding, remove scheduled tasks and Run values first: some implants download'
+        Write-NemesIISLine -Text '     their files again every few minutes. Remove accounts named svc_iis and six hex characters.'
         Write-NemesIISLine -Text '  4. Rebuild the host from known-good media. Patch the rebuilt host before it is reachable again.'
         Write-NemesIISLine -Text '  5. Check every other server those credentials could reach.'
         Write-NemesIISLine

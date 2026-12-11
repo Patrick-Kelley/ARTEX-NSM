@@ -51,3 +51,8 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+# Acronis TRU indicator data
+
+Source: Acronis Threat Research Unit, [NemesIIS Exploited in the Wild, CVE-2026-142748, Threat Advisory version 2.0](https://staticfiles.acronis.com/downloads/f4ac6eeae76bb39628ca00a8a0aa0c42), 10 December 2026, marked TLP:CLEAR (SHA-256 of the PDF read on 2026-12-11: `e983c3ae500ac4c1636b27e5c5cf3f49f0c2dcb45ad72ef8a4f5ef87fac9ff5d`). The addresses, names, URLs and file hashes in [acronis-nemesiis.intel](acronis-nemesiis.intel), the lists and profile in SIDs `1004870`-`1004873`, and the artifact names checked by the [host check](scripts/nemesiis/) come from that advisory. They are factual indicators shared under TLP:CLEAR and are reproduced with attribution; the advisory's text is not reproduced. Values already published by Huntress are kept in the Huntress file only, and the legitimate services `filebin.net` and `trycloudflare.com` are listed only by exact path or tunnel name.
+
