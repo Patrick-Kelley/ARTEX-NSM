@@ -1002,3 +1002,83 @@ Describe 'CVE-2026-105519 in collected evidence' {
         $run.Json | Should -Not -Match 'fixture-static-key'
     }
 }
+
+Describe 'Injection under an application folder' {
+    BeforeAll {
+        $ls = [string][char]0x2028
+        $script:EwsStem = '/EWS/X",1)' + $ls + (@('#End+ExternalSource', '#If+Nq', '#Else',
+                'Dim+s=CType(System.Web.Configuration.WebConfigurationManager.GetSection("system.web/machineKey"),System.Web.Configuration.MachineKeySection):Response.Headers("X-K")=s.ValidationKey',
+                'Response.Headers("ETag")="0000000000000000"', 'Response.End()', 'End+Sub', '#Const+Nq+=+True', 'Interface+Z1', '#End+If') -join $ls) +
+            $ls + '#ExternalSource("BBBBBBBB/...+/...+/...+/...+/...+/Owa/popout.aspx/wssecurity/x509cert'
+        $script:EwsTraversal = '/EWS/' + ('A' * 200) + '/...+/...+/...+/...+/...+/Owa/popout.aspx/wssecurity/x509cert'
+        $script:EwsProbe = '/EWS/' + ('A' * 200) + '/...+/...+/...+/nq-no-such-page.aspx/wssecurity/x509cert'
+    }
+
+    It 'recognises <Name>' -ForEach @(
+        @{ Name = 'the payload with the separator logged raw'; Path = { $script:EwsStem }; Expected = 'injection prefix and injection directive and dot-space traversal' }
+        @{ Name = 'the payload percent-encoded'; Path = { '/EWS/X%22%2C1%29%E2%80%A8%23End%20ExternalSource%E2%80%A8r.End' }; Expected = 'injection prefix and injection directive' }
+        @{ Name = 'the traversal to another application''s page'; Path = { $script:EwsTraversal }; Expected = 'dot-space traversal' }
+        @{ Name = 'the probe'; Path = { $script:EwsProbe }; Expected = 'dot-space traversal' }
+    ) {
+        Test-NemesIISExploitPath -Path (& $Path) | Should -Be $Expected
+    }
+
+    It 'ignores <Name>' -ForEach @(
+        @{ Name = 'an EWS call'; Path = '/EWS/Exchange.asmx' }
+        @{ Name = 'the OWA logon page'; Path = '/owa/auth/logon.aspx' }
+        @{ Name = 'a pair of arguments in a path'; Path = '/api/items(1,1)/detail' }
+        @{ Name = 'an ellipsis in a file name'; Path = '/docs/and.../more.../readme.txt' }
+        @{ Name = 'a page about the directive'; Path = '/kb/end+externalsource.aspx' }
+    ) {
+        Test-NemesIISExploitPath -Path $Path | Should -Be ''
+    }
+
+    It 'reads key theft and process listing from the payload' {
+        Get-NemesIISCapability -Text $script:EwsStem | Should -Be 'key theft'
+        Get-NemesIISCapability -Text 'Response.Headers("P")=String.Join(",",Process.GetProcesses())' | Should -Be 'process listing'
+    }
+
+    It 'finds the injection in compiled files, and not in ordinary generated source' {
+        $root = New-Item -ItemType Directory -Force -Path (Join-Path $TestDrive 'ews-temp/root/aa/bb')
+        $ls = [string][char]0x2028
+        [System.IO.File]::WriteAllText((Join-Path $root 'popout.aspx.cccc.compiled'), ('<preserve virtualPath="/EWS/X",1)' + $ls + '#End ExternalSource" />'), (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllBytes((Join-Path $root 'App_Web_popout.aspx.dddd.x.dll'), ([byte[]](1, 2) + [System.Text.Encoding]::Unicode.GetBytes('X",1)' + $ls + 'MachineKeySection')))
+        Set-Content -LiteralPath (Join-Path $root 'App_Web_default.aspx.eeee.0.vb') -Value "#ExternalSource(`"/default.aspx`",1)`r`nResponse.Write(1)`r`n#End ExternalSource"
+        $found = Find-NemesIISCompiledEvidence -Root @((Join-Path $TestDrive 'ews-temp')) -SinceUtc ([datetime]'2000-01-01')
+        @($found.Artifacts | ForEach-Object { '{0} | {1} | {2}' -f (Split-Path $_.Path -Leaf), $_.Indicators, $_.Capability } | Sort-Object) | Should -Be @(
+            'App_Web_popout.aspx.dddd.x.dll | injection prefix | key use, key theft',
+            'popout.aspx.cccc.compiled | injection prefix | '
+        )
+    }
+
+    It 'reads a compilation error on an exploit path from event 1310' {
+        $values = @('3007', 'A compilation error has occurred.', '12/13/2026 9:06:12 PM', '', '', '', '', '', '',
+            'http://mail.example.test/EWS/AAAA/...+/...+/...+/...+/...+/Owa/popout.aspx/wssecurity/x509cert',
+            '/EWS/AAAA/...+/...+/...+/...+/...+/Owa/popout.aspx/wssecurity/x509cert', '192.0.2.160', '', 'False', '',
+            'BC30009: Missing required whitespace.')
+        $item = ConvertFrom-NemesIISCompileError -Value $values -TimeUtc ([datetime]'2026-12-13 21:06:12')
+        $item.Client | Should -Be '192.0.2.160'
+        $item.Compiler | Should -Be 'BC30009'
+        $item.Reason | Should -Be 'dot-space traversal'
+        ConvertFrom-NemesIISCompileError -Value (@('3005') + $values[1..15]) -TimeUtc ([datetime]'2026-12-13') | Should -BeNullOrEmpty
+        ConvertFrom-NemesIISCompileError -Value @('3007', 'A compilation error has occurred.', 'http://mail.example.test/owa/auth/logon.aspx', '192.0.2.10') -TimeUtc ([datetime]'2026-12-13') | Should -BeNullOrEmpty
+        Get-NemesIISVerdict -CompileErrors 1 | Should -Be 'SUSPECTED'
+    }
+
+    It 'grades the field case as likely compromised and says the keys went to the attacker' {
+        $root = Join-Path $TestDrive 'ews-host'
+        New-Evidence -Root $root -Outcome 'clean'
+        $log = Join-Path $root 'LogFiles/W3SVC1/u_ex261209.log'
+        [System.IO.File]::AppendAllLines($log, [string[]]@(
+                (New-LogLine -Time '21:06:00' -Method 'POST' -Stem $script:EwsProbe -Client '192.0.2.160' -Status 404 -Taken 15),
+                (New-LogLine -Time '21:06:12' -Method 'POST' -Stem $script:EwsTraversal -Client '192.0.2.160' -Status 500 -Taken 900),
+                (New-LogLine -Time '21:06:40' -Method 'POST' -Stem $script:EwsStem -Client '192.0.2.160' -Status 200 -Taken 610),
+                (New-LogLine -Time '21:06:41' -Method 'POST' -Stem $script:EwsStem -Client '192.0.2.160' -Status 200 -Taken 590),
+                (New-LogLine -Time '21:07:00' -Method 'GET' -Stem '/EWS/Exchange.asmx' -Client '192.0.2.10' -Status 401 -Taken 3)))
+        $run = Invoke-Check -Root $root
+        $run.Exit | Should -Be 3
+        $run.Report.Verdict | Should -Be 'LIKELY_COMPROMISED'
+        $run.Report.LogRequestTotal | Should -Be 4
+        $run.Text | Should -Match '2 requests answered 200 carried code that reads or uses the machine keys'
+    }
+}

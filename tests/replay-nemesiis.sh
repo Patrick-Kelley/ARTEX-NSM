@@ -68,7 +68,8 @@ jq -e '
    [1004845,"192.0.2.41"],[1004846,"192.0.2.44"],
    [1004847,"192.0.2.43"],[1004848,"192.0.2.55"],
    [1004849,"192.0.2.40"],
-   [1004868,"192.0.2.48"],[1004868,"192.0.2.53"]]
+   [1004868,"192.0.2.48"],[1004868,"192.0.2.53"],
+   [1004875,"192.0.2.47"]]
 ' "$work/alerts.json"
 jq -e '
   (["192.0.2.60","192.0.2.61","192.0.2.77","192.0.2.78","192.0.2.79",
@@ -106,9 +107,21 @@ jq -e '
   all(.[]; .[1] | test("^192\\.0\\.2\\.10[4-6]$") | not)
 ' "$work/alerts.json"
 jq -e '
-  map(select(.[0] >= 1004870)) | unique ==
+  map(select(.[0] >= 1004870 and .[0] <= 1004873)) | unique ==
   [[1004870,"198.51.100.48"],[1004870,"198.51.100.53"],[1004871,"198.51.100.49"],
    [1004872,"198.51.100.50"],[1004873,"198.51.100.51"]]
+' "$work/alerts.json"
+# The injection anywhere in the path (1004874-1004877): the field variant under /EWS/ (.110-.113) and every
+# earlier payload that carries the same closed pragma; ordinary Exchange requests (.114-.117) stay silent.
+jq -e '
+  def hits($sid): map(select(.[0] == $sid) | .[1]) | unique;
+  hits(1004874) == (["192.0.2.112","192.0.2.113","198.51.100.20"] +
+    (["60","61","70","71","72","73","74","75","76","77","78","79","80","81","95","96","97"] | map("192.0.2." + .)) | sort) and
+  hits(1004875) == ["192.0.2.112","192.0.2.113","192.0.2.47"] and
+  hits(1004876) == ["192.0.2.110","192.0.2.111","192.0.2.112","192.0.2.113"] and
+  hits(1004877) == (["192.0.2.112","192.0.2.113","198.51.100.20"] +
+    (["60","61","70","71","72","73","74","75","76","96","97"] | map("192.0.2." + .)) | sort) and
+  all(.[]; .[1] | test("^192\\.0\\.2\\.11[4-7]$") | not)
 ' "$work/alerts.json"
 mkdir path-limit
 cd path-limit
@@ -130,10 +143,25 @@ jq -s 'map(select(.note | startswith("LocalNSM::NemesIIS_")) |
 jq -e '
   map(select(.note == "Likely_Execution") | [.client, .src]) | sort ==
   ([["192.0.2.60","192.0.2.60"],["192.0.2.61","192.0.2.61"],["192.0.2.96","192.0.2.96"],
-    ["198.51.100.20","192.0.2.60"],["198.51.100.20","192.0.2.61"],["192.0.2.97","192.0.2.97"]] +
+    ["198.51.100.20","192.0.2.60"],["198.51.100.20","192.0.2.61"],["192.0.2.97","192.0.2.97"],
+    ["192.0.2.112","192.0.2.112"],["192.0.2.113","192.0.2.113"]] +
    [range(70;77) | "192.0.2.\(.)" | [., .]] | sort)
 ' findings.json
 jq -e 'all(.[] | select(.note == "Likely_Execution"); .status == 200 and (.msg | contains("likely executed")))' findings.json
+# The field variant under /EWS/: probe and traversal flagged, payloads reported as exploit paths that read
+# machine keys, ordinary Exchange requests silent.
+jq -e '
+  (map(select(.client | test("^192\\.0\\.2\\.11[0-7]$")) | [.client, .note, .kind]) | unique) ==
+  [["192.0.2.110","Suspicious_Path","traversal through dots and spaces that Windows trims"],
+   ["192.0.2.111","Suspicious_Path","traversal through dots and spaces that Windows trims"],
+   ["192.0.2.112","Exploit_URI","closed pragma and line separator inside the path"],
+   ["192.0.2.112","Likely_Execution",""],
+   ["192.0.2.112","Suspicious_Path","traversal through dots and spaces that Windows trims"],
+   ["192.0.2.113","Exploit_URI","closed pragma and line separator inside the path"],
+   ["192.0.2.113","Likely_Execution",""],
+   ["192.0.2.113","Suspicious_Path","traversal through dots and spaces that Windows trims"]] and
+  all(.[] | select(.client == "192.0.2.112" or .client == "192.0.2.113"); .sub | startswith("payload capability: key theft"))
+' findings.json
 jq -e '
   map(select(.note == "Code_Injection_Path" and (.client | test("^192\\.0\\.2\\.6[01]$"))) |
       [.client, .status, .bytes]) | sort ==

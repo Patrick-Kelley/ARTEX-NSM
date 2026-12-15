@@ -17,7 +17,8 @@ The script is read-only unless -Patch is given. It examines:
   - the Windows Temp directory, for the marker files left by command payloads
   - process-creation events, for programs and VB compilers started by the IIS worker process, and
     file-access event 4663 for the IIS worker reading the WinSxS webadmin page (live hosts only)
-  - Application crash events, for IIS worker crashes in iiscore.dll (live hosts only)
+  - Application crash events, for IIS worker crashes in iiscore.dll, and ASP.NET event 1310 compilation errors
+    on exploit paths (live hosts only)
   - web roots, Temp, Startup, ProgramData and scheduled-task folders, Run values and local account names for
     tooling reported in NemesIIS intrusions
   - configuration that opts out of part of Microsoft's fix, and sites that meet the CVE-2026-105519
@@ -29,7 +30,8 @@ Verdicts and exit codes:
   1  TARGETED            exploit requests were logged and none is known to have run, or requests reached
                          CVE-2026-105519 and none is known to have returned a protected file
   2  SUSPECTED           weaker signs of compromise, including a CVE-2026-105519 request answered 2xx, which
-                         may have returned a protected file; investigate before trusting the host
+                         may have returned a protected file, or an ASP.NET compilation error on an exploit
+                         path; investigate before trusting the host
   3  LIKELY_COMPROMISED  the server answered 200 to an exploit request, or started the VB compiler while
                          serving one, with no artifact on the host to confirm that code ran. Treat as
                          compromised until each is explained.
@@ -151,7 +153,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$script:NemesIISVersion = '1.4.0'
+$script:NemesIISVersion = '1.5.0'
 $script:NemesIISCve = 'CVE-2026-142748'
 $script:NemesIISAdvisory = 'https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748'
 # Microsoft's Security Updates table for this CVE, revision 2 of 2026-12-09, read on 2026-12-10.
@@ -214,6 +216,10 @@ $script:NemesIISKnownSource = @{
     '137.184.195.44' = 'confirmed'
     '75.127.14.90'   = 'probable'
 }
+# Path patterns of the injection wherever it sits in the path. Separators may be logged raw or percent-encoded.
+$script:NemesIISPragmaClose = '(,|%2c)1(\)|%29)(\u2028|\u2029|%e2%80%a[89]|%u202[89])'
+$script:NemesIISDirective = '(#|%23)end(\+|%20| )+externalsource'
+$script:NemesIISTrimTraversal = '(/|%2f|\\|%5c)(\.|%2e){3,}(\+|%20| )+(/|%2f|\\|%5c)'
 $script:NemesIISCompilerChild = @('csc.exe', 'vbc.exe', 'cvtres.exe', 'conhost.exe', 'werfault.exe', 'w3wp.exe')
 $script:NemesIISShellChild = @(
     'netstat.exe', 'route.exe', 'arp.exe', 'find.exe', 'aspnet_regiis.exe', 'python.exe', 'pythonw.exe',
@@ -241,6 +247,8 @@ function Get-NemesIISCapability {
     if ($value -match 'machinekey\.(encode|protect)') { $found.Add('key use') }
     if ($value -match 'httpcontext\.current\.request\(|request\.(headers|form|querystring)\(') { $found.Add('out-of-band input') }
     if ($value -match 'chrw?\((47|92)\)|\.substring\(0,0\)') { $found.Add('separator evasion') }
+    if ($value -match 'machinekeysection|getapplicationconfig|s_autogenkeys|validationkey|decryptionkey') { $found.Add('key theft') }
+    if ($value -match 'process\.getprocesses') { $found.Add('process listing') }
     if ($found.Count -eq 0 -and $value -match '\.headers\(' -and $value -match 'x-marker|x-vultriggered') { $found.Add('marker only') }
     return ($found.ToArray() -join ', ')
 }
@@ -254,6 +262,13 @@ function Test-NemesIISExploitPath {
     # The quote may be logged raw, percent-encoded or replaced, so any short run is accepted.
     if ($value -match '^(/\([^/]*\))?/:.{1,12}?,1\)') { $why.Add('injection prefix') }
     if ($value.Contains('aspnet_webadmin') -and $value.Contains('winsxs')) { $why.Add('WinSxS webadmin page') }
+    # The same injection placed under an application folder, such as /EWS/X",1), found in the field on
+    # 2026-12-13: the pragma it closes, followed by a line separator, anywhere in the path.
+    if (-not $why.Contains('injection prefix') -and $value -match $script:NemesIISPragmaClose) { $why.Add('injection prefix') }
+    if ($value -match $script:NemesIISDirective) { $why.Add('injection directive') }
+    # Dots followed by spaces or +, which Windows trims, to reach another application's page. Probes and
+    # failed attempts carry it as well as payloads.
+    if ($value -match $script:NemesIISTrimTraversal) { $why.Add('dot-space traversal') }
     return ($why.ToArray() -join ' and ')
 }
 
@@ -297,7 +312,7 @@ function Find-NemesIISLogEvidence {
     param([string[]]$File, [datetime]$SinceUtc, [int]$MaxDetail = 500)
     $known = @($script:NemesIISKnownSource.Keys | ForEach-Object { [regex]::Escape($_) }) -join '|'
     $options = [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, Compiled'
-    $prefilter = New-Object System.Text.RegularExpressions.Regex((',1\)|winsxs|aspnet_webadmin|/\?|' + $known), $options)
+    $prefilter = New-Object System.Text.RegularExpressions.Regex((',1\)|%2c1%29|winsxs|aspnet_webadmin|/\?|externalsource|\.\.\.(\+|%20| )|' + $known), $options)
     $sinceText = $SinceUtc.ToString('yyyy-MM-dd HH:mm:ss')
     $hits = New-Object System.Collections.Generic.List[object]
     $byStatus = @{}
@@ -412,7 +427,8 @@ function Find-NemesIISLogEvidence {
                 if ($field.ContainsKey('cs-uri-stem')) {
                     $shown = $field['cs-uri-stem']
                     $reason = Test-NemesIISExploitPath -Path $shown
-                } elseif ($line -match '(^|\s)(/\([^/\s]*\))?/:\S{1,12}?,1\)' -or ($line -match 'aspnet_webadmin' -and $line -match 'winsxs')) {
+                } elseif ($line -match '(^|\s)(/\([^/\s]*\))?/:\S{1,12}?,1\)' -or ($line -match 'aspnet_webadmin' -and $line -match 'winsxs') -or
+                    $line -match $script:NemesIISPragmaClose -or $line -match $script:NemesIISDirective -or $line -match $script:NemesIISTrimTraversal) {
                     $reason = 'exploit path in a log line with no field header'
                 }
                 if ($reason -eq '') { continue }
@@ -514,6 +530,9 @@ function Find-NemesIISCompiledEvidence {
             if (Test-NemesIISToken -Haystack $content -Token 'hackedhacked') { $found.Add('hackedhacked marker') }
             if (Test-NemesIISToken -Haystack $content -Token 'x-nemesiis') { $found.Add('X-NemesIIS marker') }
             if ($isText -and ($content -match '/:.{1,12}?,1\)' -or $content -match '/\x00:\x00.{2,24}?,\x001\x00\)\x00')) { $found.Add('injection prefix') }
+            # Generated VB carries #End ExternalSource legitimately, so only the closed pragma followed by a line
+            # separator counts: UTF-8 in text files, UTF-16 in compiled pages.
+            elseif ($content -match ',1\)\xe2\x80[\xa8\xa9]' -or $content -match ',\x001\x00\)\x00[\x28\x29]\x20') { $found.Add('injection prefix') }
             if ($found.Count -eq 0) { continue }
 
             $did = New-Object System.Collections.Generic.List[string]
@@ -524,6 +543,8 @@ function Find-NemesIISCompiledEvidence {
             if ($command) { $did.Add('command execution') }
             if ((Test-NemesIISToken -Haystack $content -Token 'readalltext') -or (Test-NemesIISToken -Haystack $content -Token 'readallbytes')) { $did.Add('file read') }
             if (Test-NemesIISToken -Haystack $content -Token 'machinekey') { $did.Add('key use') }
+            if ((Test-NemesIISToken -Haystack $content -Token 'machinekeysection') -or (Test-NemesIISToken -Haystack $content -Token 's_autogenkeys') -or (Test-NemesIISToken -Haystack $content -Token 'getapplicationconfig')) { $did.Add('key theft') }
+            if (Test-NemesIISToken -Haystack $content -Token 'getprocesses') { $did.Add('process listing') }
             if ((Test-NemesIISToken -Haystack $content -Token 'x-cmd') -or (Test-NemesIISToken -Haystack $content -Token 'x-path') -or (Test-NemesIISToken -Haystack $content -Token 'request.headers')) { $did.Add('out-of-band input') }
             if ($did.Count -eq 0 -and (Test-NemesIISToken -Haystack $content -Token 'x-marker')) { $did.Add('marker only') }
 
@@ -938,6 +959,52 @@ function Find-NemesIISFormsExposure {
     return $found.ToArray()
 }
 
+function ConvertFrom-NemesIISCompileError {
+    # Reads the insertion strings of an ASP.NET event 1310. Returns the error when it is a compilation error
+    # (event code 3007) on a path that carries the injection, else $null. A failed compile of an exploit page
+    # logs this; an attacker who then fixes the payload compiles without one.
+    param([string[]]$Value, [datetime]$TimeUtc)
+    if (@($Value).Count -eq 0 -or [string]$Value[0] -ne '3007') { return $null }
+    $reason = ''
+    $url = ''
+    $client = ''
+    foreach ($item in @($Value)) {
+        $text = [string]$item
+        if ($reason -eq '') { $reason = Test-NemesIISExploitPath -Path $text }
+        if ($url -eq '' -and $text -match '^https?://') { $url = $text }
+        if ($client -eq '' -and $text -match '^(\d{1,3}\.){3}\d{1,3}$|^[0-9a-f:]*:[0-9a-f:]+$') { $client = $text }
+    }
+    if ($reason -eq '') { return $null }
+    $code = ''
+    $found = [regex]::Match((@($Value) -join ' '), '\bBC\d{5}\b')
+    if ($found.Success) { $code = $found.Value }
+    return [pscustomobject]@{
+        TimeUtc  = $TimeUtc.ToString('yyyy-MM-dd HH:mm:ss')
+        Client   = ConvertTo-NemesIISSafeText -Text $client -Max 64
+        Compiler = $code
+        Reason   = $reason
+        Url      = ConvertTo-NemesIISSafeText -Text $url -Max 300
+    }
+}
+
+function Find-NemesIISCompileError {
+    # ASP.NET event 1310 compilation errors on exploit paths, from the Application log.
+    param([datetime]$SinceUtc)
+    $found = New-Object System.Collections.Generic.List[object]
+    $events = @()
+    try {
+        $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1310; StartTime = $SinceUtc.ToLocalTime() } -ErrorAction Stop)
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
+    }
+    foreach ($record in $events) {
+        if ([string]$record.ProviderName -notlike 'ASP.NET*') { continue }
+        $item = ConvertFrom-NemesIISCompileError -Value @($record.Properties | ForEach-Object { [string]$_.Value }) -TimeUtc $record.TimeCreated.ToUniversalTime()
+        if ($null -ne $item) { $found.Add($item) }
+    }
+    return [pscustomobject]@{ Errors = @($found.ToArray() | Sort-Object TimeUtc); Read = $events.Count }
+}
+
 function Find-NemesIISWorkerCrash {
     # IIS worker crashes with the fault in iiscore.dll. On an unpatched Exchange front end one request to
     # CVE-2026-105519 can cause this; any other crash in that module looks the same.
@@ -1091,7 +1158,7 @@ function Get-NemesIISPatchState {
 function Get-NemesIISVerdict {
     param([int]$Executed, [int]$Compiled, [int]$MarkerFiles, [int]$ShellChildren, [int]$UnknownOutcome, [int]$Attempts,
         [int]$CompiledRequests = 0, [int]$CarrierReads = 0, [int]$Persistence = 0, [int]$CommandFindings = 0,
-        [int]$BypassServed = 0, [int]$BypassReached = 0)
+        [int]$BypassServed = 0, [int]$BypassReached = 0, [int]$CompileErrors = 0)
     # Neither a logged 200 nor a compile proves that code ran: a site can answer 200 to any path, and a
     # compile can fail. Host artifacts and attacker commands settle it.
     # BypassServed counts CVE-2026-105519 requests answered 2xx, which may have returned a protected file.
@@ -1099,7 +1166,7 @@ function Get-NemesIISVerdict {
     $ran = $Executed + $CompiledRequests
     if ($ran -gt 0 -and ($MarkerFiles -gt 0 -or $ShellChildren -gt 0)) { return 'COMPROMISED' }
     if ($ran -gt 0) { return 'LIKELY_COMPROMISED' }
-    if ($MarkerFiles -gt 0 -or $ShellChildren -gt 0 -or $UnknownOutcome -gt 0 -or $CarrierReads -gt 0 -or $BypassServed -gt 0) { return 'SUSPECTED' }
+    if ($MarkerFiles -gt 0 -or $ShellChildren -gt 0 -or $UnknownOutcome -gt 0 -or $CarrierReads -gt 0 -or $BypassServed -gt 0 -or $CompileErrors -gt 0) { return 'SUSPECTED' }
     if ($Attempts -gt 0 -or $BypassReached -gt 0) { return 'TARGETED' }
     return 'NO_EVIDENCE'
 }
@@ -1161,6 +1228,7 @@ function Format-NemesIISSummary {
         $parts.Add(('{0} requests: {1} ({2})' -f $script:NemesIISWindowsCve, $Report.BypassRequestTotal, $bypass))
     }
     $parts.Add(('compiled pages: {0}' -f @($Report.CompiledArtifacts).Count))
+    if (@($Report.CompileErrors).Count -gt 0) { $parts.Add(('compile errors: {0}' -f @($Report.CompileErrors).Count)) }
     $parts.Add(('marker files: {0}' -f @($Report.MarkerFiles).Count))
     if (@($Report.CompiledRequests).Count + [int]$Report.CarrierCompiles -gt 0) { $parts.Add(('compiled exploit requests: {0}' -f (@($Report.CompiledRequests).Count + [int]$Report.CarrierCompiles))) }
     if (@($Report.CommandFindings).Count -gt 0) { $parts.Add(('attacker commands: {0}' -f @($Report.CommandFindings).Count)) }
@@ -1685,7 +1753,15 @@ function Invoke-NemesIISAssessment {
         $formsExposure = @(Find-NemesIISFormsExposure -Site $configuration.Sites)
     }
     $workerCrashes = @()
+    $compileErrors = @()
     if ($Live) {
+        try {
+            $compile = Find-NemesIISCompileError -SinceUtc $SinceUtc
+            $compileErrors = @($compile.Errors)
+            & $note 'ASP.NET compilation errors' 'examined' ('event 1310 records read: {0}; compilation errors on exploit paths: {1}.' -f $compile.Read, $compileErrors.Count)
+        } catch {
+            & $note 'ASP.NET compilation errors' 'error' $_.Exception.Message
+        }
         try {
             $crash = Find-NemesIISWorkerCrash -SinceUtc $SinceUtc
             $workerCrashes = @($crash.Times)
@@ -1724,7 +1800,7 @@ function Invoke-NemesIISAssessment {
         -ShellChildren $shells.Count -UnknownOutcome ([int]$logs.ByStatus['unknown']) -Attempts $logs.Total `
         -CompiledRequests ($compiledRequests.Count + $carrierCompiles.Count) -CarrierReads $carrierReads.Count `
         -Persistence @($persistence.Artifacts).Count -CommandFindings $commandFindings.Count `
-        -BypassServed $bypassServed -BypassReached $logs.BypassTotal
+        -BypassServed $bypassServed -BypassReached $logs.BypassTotal -CompileErrors $compileErrors.Count
     $incomplete = @($coverage | Where-Object { $_.Status -ne 'examined' }).Count -gt 0
 
     return [pscustomobject]@{
@@ -1750,6 +1826,7 @@ function Invoke-NemesIISAssessment {
         BypassRequestsByStatus    = $logs.BypassByStatus
         FormsExposure             = $formsExposure
         WorkerCrashes             = $workerCrashes
+        CompileErrors             = $compileErrors
         CompiledArtifacts         = $compiled.Artifacts
         MarkerFiles               = $markers
         StartedPrograms           = $processes
@@ -1865,6 +1942,19 @@ function Write-NemesIISReport {
             Write-NemesIISLine -Text ('    SERVED  {0}  from {1}  status {2}  {3}' -f $request.TimeUtc, $source, $request.Status, $request.Path) -Color 'Red'
         }
     }
+    $compileErrors = @($Report.CompileErrors)
+    if ($compileErrors.Count -gt 0) {
+        Write-NemesIISLine -Text ('  ASP.NET compilation errors on exploit paths (event 1310, code 3007): {0}.' -f $compileErrors.Count) -Color 'Yellow'
+        Write-NemesIISLine -Text '    The server tried to compile an injected page. A failed compile is often followed by a corrected payload that'
+        Write-NemesIISLine -Text '    compiles and leaves no further error.'
+        Write-NemesIISList -Item $compileErrors -Limit $limit -Rest 'compilation errors' -Line {
+            param($item)
+            $later = @($Report.LogRequests | Where-Object { $_.Status -eq '200' -and $item.Client -ne '' -and ($_.Client -eq $item.Client -or $_.Forwarded -eq $item.Client) -and [string]::CompareOrdinal($_.TimeUtc, $item.TimeUtc) -ge 0 }).Count
+            $tail = ''
+            if ($later -gt 0) { $tail = ('; {0} later exploit requests from this client were answered 200' -f $later) }
+            Write-NemesIISLine -Text ('    {0}  from {1}  {2}  [{3}]{4}' -f $item.TimeUtc, $(if ($item.Client) { $item.Client } else { 'unknown client' }), $item.Compiler, $item.Reason, $tail) -Color $(if ($later -gt 0) { 'Red' } else { '' })
+        }
+    }
     $crashes = @($Report.WorkerCrashes)
     if ($crashes.Count -gt 0) {
         Write-NemesIISLine -Text ('  Worker crashes: the IIS worker crashed in iiscore.dll {0} times, last at {1} UTC.' -f $crashes.Count, $crashes[-1]) -Color 'Yellow'
@@ -1965,6 +2055,11 @@ function Write-NemesIISReport {
             foreach ($name in $accounts) { Write-NemesIISLine -Text ('  Content access account to reset: ' + $name) }
             foreach ($name in $secrets) { Write-NemesIISLine -Text ('  Secrets to rotate: ' + $name) }
             foreach ($name in $certificates) { Write-NemesIISLine -Text ('  Certificate to reissue: ' + $name) }
+        }
+        $keyReads = @($Report.LogRequests | Where-Object { $_.Status -eq '200' -and $_.Capability -match 'key theft|key use' })
+        if ($keyReads.Count -gt 0) {
+            Write-NemesIISLine -Text ('  {0} requests answered 200 carried code that reads or uses the machine keys. Treat the keys as sent to' -f $keyReads.Count) -Color 'Red'
+            Write-NemesIISLine -Text '  the attacker: they keep working after the host is patched or rebuilt with the same keys.' -Color 'Red'
         }
         Write-NemesIISLine -Text '  ASP.NET machine keys: regenerate them, including auto-generated ones (the AutoGenKeys registry store), and'
         Write-NemesIISLine -Text '  invalidate sessions. Stolen keys let an attacker forge ViewState and cookies after the host is patched.'

@@ -311,6 +311,11 @@ event http_request(c: connection, method: string, original_URI: string, unescape
 	local quote_prefix = F;
 	local quote_prefix_cookieless = F;
 	local cookieless_prefix = F;
+	local pragma_close = F;
+	local directive = F;
+	local trim_traversal = F;
+	local steals_key = F;
+	local lists_processes = F;
 	local runs_command = F;
 	local reads_file = F;
 	local uses_key = F;
@@ -334,6 +339,8 @@ event http_request(c: connection, method: string, original_URI: string, unescape
 		local key_token = /machinekey\.(encode|protect)/ in code;
 		local input_token = /httpcontext\.current\.request\(|request\.(headers|form|querystring)\(/ in code;
 		local separator_token = /chrw?\((47|92)\)|\.substring\(0,0\)/ in code;
+		local key_theft_token = /machinekeysection|getapplicationconfig|s_autogenkeys|validationkey|decryptionkey/ in code;
+		local process_token = /process\.getprocesses/ in code;
 		local marker_token = /\.headers\(/ in code && /x-marker|x-vultriggered/ in code;
 		local has_vb_source = /shared sub new|(#|%23)end externalsource|sub r\(__ctrl\) (#|%23)const p=1 (#|%23)endif/ in code ||
 			/\.write\(|\.headers\(|httpcontext\.current|system\.(diagnostics|io|environment)/ in code ||
@@ -344,6 +351,17 @@ event http_request(c: connection, method: string, original_URI: string, unescape
 		uses_key = uses_key || key_token;
 		takes_input = takes_input || input_token;
 		evades_separator = evades_separator || separator_token;
+		steals_key = steals_key || key_theft_token;
+		lists_processes = lists_processes || process_token;
+
+		# The same injection under an application folder, such as /EWS/X",1): the closed pragma followed
+		# by a line separator, the directive it closes, and dots plus spaces that Windows trims.
+		if ( /(,|%2c)1(\)|%29)(\xe2\x80\xa8|\xe2\x80\xa9|%e2%80%a[89]|%u202[89])/ in current_path )
+			pragma_close = T;
+		if ( /(#|%23)end([ +]|%20)+externalsource/ in current_path )
+			directive = T;
+		if ( /([\/\\]|%2f|%5c)(\.|%2e)(\.|%2e)(\.|%2e)+(\+|%20| )+([\/\\]|%2f|%5c)/ in current_path )
+			trim_traversal = T;
 		sets_marker = sets_marker || marker_token;
 
 		if ( has_dot_traversal && has_unicode_quote )
@@ -403,6 +421,10 @@ event http_request(c: connection, method: string, original_URI: string, unescape
 		nemesiis_add(state, NemesIIS_Exploit_URI, "exploit quote prefix");
 	else if ( cookieless_prefix && (suspicious_path || winsxs_path) )
 		nemesiis_add(state, NemesIIS_Exploit_URI, "cookieless ASP.NET prefix on exploit path");
+	else if ( pragma_close || directive )
+		nemesiis_add(state, NemesIIS_Exploit_URI, pragma_close ? "closed pragma and line separator inside the path" : "#End ExternalSource directive in the path");
+	if ( trim_traversal )
+		nemesiis_add(state, NemesIIS_Suspicious_Path, "traversal through dots and spaces that Windows trims");
 
 	if ( winsxs_path )
 		{
@@ -410,7 +432,7 @@ event http_request(c: connection, method: string, original_URI: string, unescape
 		state$winsxs_uri = original_URI;
 		}
 
-	state$exploit_path = quote_prefix || code_injection_path || winsxs_path;
+	state$exploit_path = quote_prefix || code_injection_path || winsxs_path || pragma_close || directive;
 	if ( state$exploit_path || suspicious_path )
 		{
 		local classes: vector of string = vector();
@@ -420,6 +442,10 @@ event http_request(c: connection, method: string, original_URI: string, unescape
 			classes += "file read";
 		if ( uses_key )
 			classes += "key use";
+		if ( steals_key )
+			classes += "key theft";
+		if ( lists_processes )
+			classes += "process listing";
 		if ( takes_input )
 			classes += "out-of-band input";
 		if ( evades_separator )
