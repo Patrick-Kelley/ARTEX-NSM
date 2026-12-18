@@ -6,3 +6,5 @@
 @load ./nemesiis
 @load ./nemesiis-intel
 @load ./sap-saml
+@load ./agentic
+@load ./agentic-reports-intel

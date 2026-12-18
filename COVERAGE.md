@@ -48,7 +48,7 @@ The [December console research](https://github.com/ThreatDefence/agentic-attack-
 | Parallel stages, scans and lateral movement | Existing family-burst, repeated visitor callback, Kerberos-error and SMB/WinRM fan-out findings can be correlated by time and endpoint. A port is not credential reuse; timing does not establish common control. Confirm with server, firewall and identity logs. |
 | Shell processes, incrementing script files, secret reads, cloud and identity changes | Use the report's Defender XDR process/file hunts and service-principal sign-in hunt, and Sentinel's audit-log credential/role correlation. Collect endpoint process/file events, Entra service-principal sign-ins and AuditLogs, Graph activity and resource diagnostics (including Key Vault/Storage). IIS, App Service or gateway access logs can supply HTTP evidence when TLS hides it from the sensor. Missing telemetry is not a negative finding. |
 
-For triage, verify authorized scanners, approved webhook integrations and proxy/NAT boundaries first. Correlate with WAF or decoy events and independent endpoint or identity evidence before attributing an actor or blocking traffic. No active probing, decoys, tenant policies or prevention settings are deployed by this pack.
+For triage, verify authorized scanners, approved webhook integrations and proxy/NAT boundaries first. Correlate with WAF or decoy events and independent endpoint or identity evidence before attributing an actor or blocking traffic. No active probing, decoys, tenant policies or prevention settings are deployed by this pack; [agentic.zeek](agentic.zeek) only reports requests for decoy paths that a site plants itself.
 
 - Native reference parity does not imply parity with every SIEM query. The source's ARTEX hunt numbers 1, 4, 12, 16, 20-24 and 29-31 have mixed network and non-network evidence: use the mapped IP/DNS/HTTP/TLS/file or flow sightings above only for the observed portion. A hostname or downloaded binary is not evidence of SQL execution, cloud enumeration, an installed console, or a compromised host.
 - Hunts 2-3, 5-11, 13-15, 18-19, 26-28 and the host/cloud portions of 16, 20, 22 and 31 need authoritative sign-in, audit, storage, endpoint, database, or application records for their conclusions. Timing on a TCP connection is not a password-spray success; a web response does not establish an account was registered. Bracketed-paste bytes in a terminal are not normally visible to a network sensor.
@@ -56,6 +56,32 @@ For triage, verify authorized scanners, approved webhook integrations and proxy/
 - Cross-worker native correlations, unseen/cached DNS, encrypted app data, unobserved handshakes and incomplete file reassembly can cause misses. HTTP response title matching in Zeek is chunk-local. Site and allowlist settings, proxy/NAT identity, historical IP reuse and legitimate tools affect specificity. Test traffic does not estimate production precision or recall.
 
 To refresh **only** the pinned factual snapshot, run `ruby tools/refresh-indicators.rb /path/to/agentic-attack-detections`; neither refresh nor upstream access is needed to deploy or replay the standalone pack.
+
+### FBI, Unit 42 and Cloudflare, November-December 2026
+
+Four reports that the pinned inventory predates. They add indicators, one client name and a set of behaviours; none ties traffic to an actor on its own.
+
+| Report finding | Zeek | Suricata or hunt |
+|---|---|---|
+| 102 addresses seen in ARTEX and other AI-enabled intrusions ([FBI PSA 261205](https://www.ic3.gov/PSA/2026/PSA261205), 5 December) | [agentic-reports.intel](agentic-reports.intel), source `FBI-PSA261205-ARTEX` | `1004888`, initiator side, once per pair per hour |
+| Cairn controller and staging node of CL-STA-1238 ([Unit 42](https://unit42.paloaltonetworks.com/cairn-framework-ai-autonomous-attacks/), 12 November) | [agentic-reports.intel](agentic-reports.intel), source `Unit42-CL-STA-1238-Cairn` | `1004889` |
+| "artex" anywhere in the User-Agent, such as `artex-auth-pentest` (FBI) | `Agentic_Client_Name` in [agentic.zeek](agentic.zeek) | `1004886`. The reported identifiers in `1004810` and `Campaign_HTTP_Marker` did not include this form |
+| The placeholder `deadbeefdeadbeefdeadbeef12` submitted as input ([Unit 42](https://unit42.paloaltonetworks.com/artex-and-ai-powered-red-teaming-tools/), 11 November) | `Agentic_Canary_Input`, in the URI, a header or the request body | `1004887`, anywhere in the client stream |
+| Think-then-act cadence: bursts of one to 14 requests about a second apart, then a 25-31 s pause for the model (Unit 42) | Not native | `think_then_act` in [hunt-http.rb](hunt-http.rb): at least five such pauses in a row between bursts from one external source to one host, the pauses varying by at least 0.5 s, three bursts of two or more requests, and eight distinct non-static paths |
+| Attack sequences replayed identically about 30 s apart (Unit 42) | Not native | `replayed_sequence`: three consecutive bursts with the same three or more non-static requests, starting 25-35 s apart, where the sequence writes or is refused (4xx/5xx) |
+| Agents follow links in responses that people never see (the Cairn author's deception proposal; Unit 42's defensive deception) | `Decoy_Path_Hit` for paths a site lists in `LocalNSM::decoy_paths`; empty by default | A one-line rule per decoy path, below |
+| Cloudflare Worker scripts named `artex-*`, `artex-pgrecon-*`, `artex-pgw-*` and `artex-do-*` after a stolen CI/CD token ([Cloudflare](https://blog.cloudflare.com/adapting-to-ai-penetration-testing-orchestrators/), 12 November) | Not visible to a network sensor | Hunt Cloudflare audit logs for Worker creation with those names, and any account token used without IP restrictions |
+
+Decoys are planted by the site, for example a link in a page's `<head>` or an HTML comment that points to a path nothing serves. To report requests for them in Suricata as well, add a rule per path, such as `alert http any any -> $HOME_NET any (msg:"LOCAL decoy path requested"; flow:established,to_server; http.uri; content:"/internal/build"; startswith; nocase; pcre:"/^\/internal\/build(?:\?|$)/i"; sid:<site SID>; rev:1;)`. The expression stops a longer path such as `/internal/builds` from matching.
+
+Limits:
+
+- **Addresses age fast.** The FBI says the listed addresses may be cloud, virtual or proxy hosts that are reassigned; several sit in consumer ranges. They carry the same `review_by` date as the other address rules and are hunt context, not a blocklist.
+- `1004886` matches "artex" as a substring, so a product whose name contains it would match. The FBI also warns that agents put words such as "authorized" or "security-scan" and copied domain names in their User-Agents; those are too common to alert on and are not implemented.
+- Unit 42's other placeholders, `evil.com` and `test@example.com`, are used by many people and tools and are not alerted on. The `deadbeef` value matches only in cleartext and is not decoded from compressed or encoded bodies.
+- The timing hunts are leads. A browser page that refreshes on a timer can produce a replayed sequence, NAT can merge clients, and a single agent spread across several source addresses is not joined. They have been tested on synthetic records only. Unit 42's other hallmarks (polling every 48 s for days, a read after every write, write-then-delete on storage) are not implemented: each is common in legitimate API clients.
+- A decoy hit is only as good as the decoy. A path that a crawler, monitor or old bookmark can reach will produce hits from them too.
+- These two addresses are the only Cairn indicators this repository ships. [ThreatDefence's detections](https://github.com/ThreatDefence/agentic-attack-detections) carry a wider Cairn set, including its worker container image, and did not include these addresses when checked on 2026-12-18.
 
 ### NemesIIS incident, December 2026
 
